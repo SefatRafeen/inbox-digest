@@ -1,13 +1,12 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { DigestState, EmailAccount, Message, MessageKind } from './types';
 import { THEME_IDS, THEME_META } from './themes';
 import { dateLabel, defaultReply, itemAccountMatches, messageTitle, normalizeMessage, priorityLabel, vibrate } from './model';
 import { useDigestState } from './store';
 import { ButtonGlyph, DigestIcon, GearIcon } from './icons';
 import {
-  connectGmail, dropConnection, fetchAccountMessages, fetchProfile, getConnection,
-  getStoredClientId, registerConnection, resolveClientId, setStoredClientId,
-  type GmailConnectionInfo,
+  disconnectBackendAccount, fetchBackendDigest, fetchBackendStatus, startBackendConnect,
+  type BackendDigest,
 } from './gmail';
 
 const EFFECTS = [
@@ -99,14 +98,15 @@ export default function App() {
   const [panel, setPanel] = useState<'add' | 'import' | null>(null);
   const [newAccountEmail, setNewAccountEmail] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
-  // Gmail browser connections: token lives in gmail.ts memory only; here we
-  // keep just {email, expiresAt} for status dots/labels.
-  const [connections, setConnections] = useState<Record<string, GmailConnectionInfo>>({});
-  const [syncingId, setSyncingId] = useState<string | null>(null);
+  // Backend Gmail connection: tokens live only on the server (encrypted in
+  // Turso). Here we keep just the configured flag + connected emails from
+  // /api/auth/status, plus per-account error strings for the rows.
+  const [backendConfigured, setBackendConfigured] = useState<boolean | null>(null);
+  const [backendMissing, setBackendMissing] = useState<string[]>([]);
+  const [connectedEmails, setConnectedEmails] = useState<string[]>([]);
+  const [syncingAll, setSyncingAll] = useState(false);
   const [syncErrors, setSyncErrors] = useState<Record<string, string>>({});
-  const [clientIdInput, setClientIdInput] = useState(() => getStoredClientId());
-  const [showGmailSetup, setShowGmailSetup] = useState(false);
-  const [pendingConnectId, setPendingConnectId] = useState<string | null>(null);
+  const [showGmailSetup, setShowGmailSetup] = useState(true);
 
   const patch = (p: Partial<DigestState>) => setState((s) => ({ ...s, ...p }));
   const setMessages = (messages: Message[]) => patch({ messages });
@@ -159,12 +159,22 @@ export default function App() {
 
   const removeAccount = (id: string) => {
     vibrate([8, 30, 8]);
-    dropConnection(id);
-    setConnections((prev) => { const next = { ...prev }; delete next[id]; return next; });
+    const account = state.accounts.find((a) => a.id === id);
+    const email = (account?.email || '').trim().toLowerCase();
+    const wasConnected = !!email && connectedEmails.some((e) => e.toLowerCase() === email);
+    if (wasConnected && email) {
+      // Best-effort: delete the encrypted token server-side, then forget locally.
+      void disconnectBackendAccount(email)
+        .then((remaining) => setConnectedEmails(remaining.length ? remaining : (prev) => prev.filter((e) => e.toLowerCase() !== email)))
+        .catch(() => setConnectedEmails((prev) => prev.filter((e) => e.toLowerCase() !== email)));
+    }
     setSyncErrors((prev) => { const next = { ...prev }; delete next[id]; return next; });
     patch({
       accounts: state.accounts.filter((a) => a.id !== id),
       selectedAccountIds: selectedIds.filter((x) => x !== id),
+      messages: wasConnected
+        ? state.messages.filter((m) => !(m.sourceAccountId === id && m.id.startsWith('gmail-')))
+        : state.messages,
     });
   };
   const addAccount = () => {
@@ -176,108 +186,153 @@ export default function App() {
     setNewAccountEmail('');
   };
 
-  const setAccountError = (id: string, msg: string) =>
-    setSyncErrors((prev) => (msg ? { ...prev, [id]: msg } : { ...prev, [id]: '' }));
-
-  const boundAccountForEmail = (clicked: EmailAccount, realEmail: string): EmailAccount => {
-    if ((clicked.email || '').trim().toLowerCase() === realEmail) return clicked;
-    const existing = state.accounts.find((a) => (a.email || '').trim().toLowerCase() === realEmail);
-    if (existing) return existing;
-    return { id: `gmail-${realEmail.replace(/[^a-z0-9]+/gi, '-')}`, email: realEmail, label: `Gmail · ${realEmail}` };
+  const boundIdForEmail = (email: string, base: EmailAccount[]) => {
+    const lower = email.trim().toLowerCase();
+    const hit = base.find((a) => (a.email || '').trim().toLowerCase() === lower);
+    if (hit) return hit.id;
+    return `gmail-${lower.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`;
   };
 
-  const syncAccount = async (bound: EmailAccount, accessToken: string) => {
-    const fetched = await fetchAccountMessages(accessToken, bound);
+  const applyDigestPayload = (payload: BackendDigest) => {
+    const errorsById: Record<string, string> = {};
+    for (const [email, msg] of Object.entries(payload.errors || {})) {
+      errorsById[boundIdForEmail(email, state.accounts)] = msg;
+    }
+    setSyncErrors(errorsById);
+    setConnectedEmails(payload.connectedAccounts || []);
     setState((prev) => {
-      const accounts = prev.accounts.some((a) => a.id === bound.id) ? prev.accounts : [...prev.accounts, bound];
+      let accounts = [...prev.accounts];
+      for (const rawEmail of [...(payload.connectedAccounts || []), ...payload.items.map((it) => it.accountEmail)]) {
+        const email = (rawEmail || '').trim().toLowerCase();
+        if (!email) continue;
+        const id = boundIdForEmail(email, accounts);
+        if (!accounts.some((a) => a.id === id)) {
+          accounts = [...accounts, { id, email, label: `Gmail · ${email}` }];
+        }
+      }
       const localById = new Map(prev.messages.map((m) => [m.id, m]));
-      const mergedFetched = fetched.map((m) => {
-        const old = localById.get(m.id);
-        return old
-          ? { ...m, reviewed: old.reviewed, removed: old.removed, draft: old.draft || m.draft, decisionSummary: old.decisionSummary || m.decisionSummary, suggestions: old.suggestions?.length ? old.suggestions : m.suggestions }
-          : m;
-      });
-      const fetchedIds = new Set(mergedFetched.map((m) => m.id));
-      const kept = prev.messages.filter((m) => !(m.sourceAccountId === bound.id && m.id.startsWith('gmail-') && !fetchedIds.has(m.id)));
+      const merged = payload.items
+        .map((rawItem) => {
+          const boundId = boundIdForEmail(rawItem.accountEmail, accounts);
+          const normalized = normalizeMessage({ ...rawItem, sourceAccountId: boundId }, boundId);
+          if (!normalized) return null;
+          const old = localById.get(normalized.id);
+          return old
+            ? { ...normalized, reviewed: old.reviewed, removed: old.removed, draft: old.draft || normalized.draft, decisionSummary: old.decisionSummary || normalized.decisionSummary, suggestions: old.suggestions?.length ? old.suggestions : normalized.suggestions }
+            : normalized;
+        })
+        .filter((m): m is Message => !!m);
+      const fetchedIds = new Set(merged.map((m) => m.id));
+      const okBoundIds = new Set(
+        (payload.connectedAccounts || [])
+          .filter((e) => !(payload.errors || {})[e])
+          .map((e) => boundIdForEmail(e, accounts)),
+      );
+      const kept = prev.messages.filter(
+        (m) => !(okBoundIds.has(m.sourceAccountId) && m.id.startsWith('gmail-') && !fetchedIds.has(m.id)),
+      );
       const keptIds = new Set(kept.map((m) => m.id));
-      return { ...prev, accounts, messages: [...kept, ...mergedFetched.filter((m) => !keptIds.has(m.id))] };
+      return { ...prev, accounts, messages: [...kept, ...merged.filter((m) => !keptIds.has(m.id))] };
     });
-    return fetched.length;
   };
 
-  const connectAccount = async (account: EmailAccount) => {
-    const clientId = resolveClientId();
-    if (!clientId) {
-      setPendingConnectId(account.id);
+  const loadBackendDigest = async () => {
+    setSyncingAll(true);
+    try {
+      const payload = await fetchBackendDigest();
+      applyDigestPayload(payload);
+      const count = payload.items.length;
+      setFeedback(`Gmail loaded — ${count} recent item${count === 1 ? '' : 's'}.`);
+      return payload;
+    } catch (e) {
+      setFeedback(e instanceof Error ? e.message : 'Refresh failed. Tap Connect Gmail again.');
+      return null;
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
+  const beginConnect = (account?: EmailAccount) => {
+    vibrate(8);
+    if (backendConfigured === false) {
       setShowGmailSetup(true);
       setSettingsView('accounts');
-      setAccountError(account.id, 'Paste your Google Client ID in the Gmail setup box below, tap Save, then Connect again.');
+      setFeedback('Gmail backend is not configured yet — finish the one-time setup in Settings > Accounts, then tap Connect.');
       return;
     }
-    vibrate(8);
-    setSyncingId(account.id);
-    setAccountError(account.id, '');
-    try {
-      const { accessToken, expiresAt } = await connectGmail(clientId, account.email || undefined);
-      const profile = await fetchProfile(accessToken);
-      const realEmail = profile.emailAddress;
-      const bound = boundAccountForEmail(account, realEmail);
-      registerConnection(bound.id, accessToken, realEmail, expiresAt);
-      setConnections((prev) => ({ ...prev, [bound.id]: { email: realEmail, expiresAt } }));
-      const count = await syncAccount(bound, accessToken);
-      vibrate([10, 40, 10]);
-      setFeedback(`Gmail connected — ${count} recent item${count === 1 ? '' : 's'} loaded.`);
-    } catch (e) {
-      setAccountError(account.id, e instanceof Error ? e.message : 'Gmail connection failed. Try again.');
-    } finally {
-      setSyncingId(null);
-    }
-  };
-
-  const saveClientId = async () => {
-    vibrate(10);
-    setStoredClientId(clientIdInput);
-    setFeedback('Google Client ID saved in this browser only.');
-    const pendingId = pendingConnectId;
-    setPendingConnectId(null);
-    if (pendingId && resolveClientId()) {
-      const target = state.accounts.find((a) => a.id === pendingId) || state.accounts[0];
-      if (target) void connectAccount(target);
-    }
+    startBackendConnect(account?.email);
   };
 
   const refreshAll = async () => {
-    const live = state.accounts.filter((a) => connections[a.id]);
-    if (!live.length) {
+    if (backendConfigured === false) {
+      setShowGmailSetup(true);
+      setSettingsView('accounts');
+      setFeedback('Gmail backend is not configured yet — see Settings > Accounts for the one-time setup.');
+      return;
+    }
+    if (!connectedEmails.length) {
       setFeedback('No Gmail is connected yet. Tap Connect Gmail first.');
       return;
     }
     vibrate(8);
-    for (const account of live) {
-      const conn = getConnection(account.id);
-      if (!conn) {
-        setAccountError(account.id, 'This connection expired. Tap Reconnect for this account.');
-        continue;
-      }
-      setSyncingId(account.id);
-      setAccountError(account.id, '');
-      try {
-        const count = await syncAccount(account, conn.accessToken);
-        setFeedback(`Refreshed ${account.email || account.label} — ${count} items.`);
-      } catch (e) {
-        setAccountError(account.id, e instanceof Error ? e.message : 'Refresh failed. Tap Reconnect.');
-      } finally {
-        setSyncingId(null);
-      }
-    }
+    await loadBackendDigest();
   };
 
-  const hasLiveConnection = state.accounts.some((a) => connections[a.id] && getConnection(a.id));
-  const connectPrimary = () => {
-    const target = state.accounts[0];
-    if (target) void connectAccount(target);
-    else { setShowGmailSetup(true); setSettingsView('accounts'); }
-  };
+  const hasLiveConnection = connectedEmails.length > 0;
+  const connectPrimary = () => beginConnect();
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const status = await fetchBackendStatus();
+        if (cancelled) return;
+        setBackendConfigured(status.configured);
+        setBackendMissing(status.missing || []);
+        setConnectedEmails(status.connectedAccounts || []);
+        if (status.connectedAccounts.length) {
+          setState((prev) => {
+            let accounts = [...prev.accounts];
+            for (const rawEmail of status.connectedAccounts) {
+              const email = rawEmail.trim().toLowerCase();
+              if (!email) continue;
+              const id = boundIdForEmail(email, accounts);
+              if (!accounts.some((a) => a.id === id)) {
+                accounts = [...accounts, { id, email, label: `Gmail · ${email}` }];
+              }
+            }
+            return accounts.length === prev.accounts.length ? prev : { ...prev, accounts };
+          });
+        }
+        const params = new URLSearchParams(window.location.search);
+        const connected = params.get('connected');
+        const authError = params.get('auth_error');
+        if (authError) {
+          const messages: Record<string, string> = {
+            backend_not_configured: 'Gmail backend is not configured yet — see Settings > Accounts for the one-time setup.',
+            invalid_state: 'Sign-in expired before finishing. Tap Connect Gmail again.',
+            missing_refresh_token: 'Google did not return a long-lived connection. Tap Connect Gmail again and allow access.',
+            google_error: 'Google sign-in was cancelled or denied. Tap Connect Gmail to try again.',
+            connect_failed: 'Gmail connection failed. Tap Connect Gmail again.',
+            missing_code: 'Google sign-in did not finish. Tap Connect Gmail again.',
+          };
+          setFeedback(messages[authError] || 'Gmail connection failed. Tap Connect Gmail again.');
+        }
+        if (connected || status.connectedAccounts.length) {
+          await loadBackendDigest();
+        }
+        if (cancelled) return;
+        if ((connected || authError) && window.history.replaceState) {
+          window.history.replaceState(null, '', window.location.pathname);
+        }
+      } catch {
+        if (!cancelled) setBackendConfigured(false);
+      }
+    })();
+    return () => { cancelled = true; };
+    // Runs once on mount; helpers read the latest state through functional updates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const allVisibleCount = state.messages.filter((m) => !m.removed).length;
   const filteredOut = allVisibleCount - entries.length;
@@ -292,7 +347,7 @@ export default function App() {
   const statusCopy = {
     clear: { title: 'All clear', copy: 'Nothing in your recent inbox needs your attention.' },
     filtered: { title: 'No emails from selected accounts', copy: 'Nothing from the selected email accounts is in your digest right now.' },
-    empty: { title: 'Connect your Gmail', copy: 'Sign in with Gmail and your recent important mail will load here, grouped Urgent / Important and sorted by time. Read-only — nothing is stored on a server.' },
+    empty: { title: 'Connect your Gmail', copy: 'Sign in with Google and your recent important mail will load here, grouped Urgent / Important and sorted by time. Read-only Gmail access; the connection token stays encrypted on the server.' },
   } as const;
 
   const openDetail = (id: string) => setDetailId(id);
@@ -326,10 +381,10 @@ export default function App() {
               <h1>Inbox digest</h1>
               <p className="swipe-hint">Swipe either way to dismiss.</p>
               <div className="add-import-bar">
-                <button type="button" className="mini-pill" disabled={!!syncingId} onClick={() => { vibrate(8); void connectPrimary(); }}>
-                  {syncingId ? 'Connecting…' : hasLiveConnection ? 'Connect another Gmail' : 'Connect Gmail'}
+                <button type="button" className="mini-pill" disabled={syncingAll} onClick={() => connectPrimary()}>
+                  {syncingAll ? 'Loading…' : hasLiveConnection ? 'Connect another Gmail' : 'Connect Gmail'}
                 </button>
-                <button type="button" className="mini-pill alt" disabled={!!syncingId} onClick={() => { vibrate(8); void refreshAll(); }}>Refresh</button>
+                <button type="button" className="mini-pill alt" disabled={syncingAll} onClick={() => { vibrate(8); void refreshAll(); }}>Refresh</button>
               </div>
               <div className="secondary-links">
                 <button type="button" className="text-link" onClick={() => { vibrate(6); setPanel('add'); }}>Add item manually</button>
@@ -347,8 +402,8 @@ export default function App() {
                   {phase === 'empty' && (
                     <>
                       <div className="empty-actions">
-                        <button type="button" className="mini-pill" disabled={!!syncingId} onClick={() => { vibrate(8); void connectPrimary(); }}>
-                          {syncingId ? 'Connecting…' : 'Connect Gmail'}
+                        <button type="button" className="mini-pill" disabled={syncingAll} onClick={() => connectPrimary()}>
+                          {syncingAll ? 'Loading…' : 'Connect Gmail'}
                         </button>
                       </div>
                       <div className="secondary-links centered">
@@ -432,11 +487,11 @@ export default function App() {
                       <button
                         type="button"
                         className="account-connect"
-                        disabled={syncingId === a.id}
-                        onClick={() => void connectAccount(a)}
-                        aria-label={`${connections[a.id] ? 'Reconnect' : 'Connect'} ${a.email || a.label} with Gmail`}
+                        disabled={syncingAll}
+                        onClick={() => beginConnect(a)}
+                        aria-label={`${connectedEmails.some((e) => e.toLowerCase() === (a.email || '').trim().toLowerCase()) ? 'Reconnect' : 'Connect'} ${a.email || a.label} with Gmail`}
                       >
-                        {syncingId === a.id ? '…' : connections[a.id] ? 'Reconnect' : 'Connect'}
+                        {connectedEmails.some((e) => e.toLowerCase() === (a.email || '').trim().toLowerCase()) ? 'Reconnect' : 'Connect'}
                       </button>
                       <button type="button" className="account-remove" aria-label={`Remove ${a.email || a.label}`} title="Remove this local account label" onClick={() => removeAccount(a.id)}>×</button>
                     </div>
@@ -445,46 +500,47 @@ export default function App() {
               </div>
               {state.accounts.length === 0 && <p className="accounts-note">No email accounts are added yet. Add one below, or stay on All.</p>}
               {state.accounts.map((a) => {
-                const conn = connections[a.id];
+                const isConnected = connectedEmails.some((e) => e.toLowerCase() === (a.email || '').trim().toLowerCase());
                 const err = syncErrors[a.id];
-                if (!conn && !err) return null;
+                if (!isConnected && !err) return null;
                 return (
                   <p key={a.id} className={`sync-status${err ? ' is-error' : ''}`} role="status">
-                    {a.email || a.label}: {err || (conn ? `Connected as ${conn.email} — tap Refresh in the digest to reload. Tokens expire in about an hour; reconnect then.` : '')}
+                    {a.email || a.label}: {err || 'Connected — tap Refresh in the digest to reload. Reconnect only if Google asks.'}
                   </p>
                 );
               })}
-              <p className="accounts-note">Selecting one or more emails shows only those accounts&apos; items — hidden, not deleted. Unchecking the last selected email returns to All. Items with no source account show in All only. Tap Connect on a row to sign in with that Gmail (read-only).</p>
+              <p className="accounts-note">Selecting one or more emails shows only those accounts&apos; items — hidden, not deleted. Unchecking the last selected email returns to All. Items with no source account show in All only. Tap Connect on a row and Google’s sign-in page opens; after you approve read-only access, the digest reloads with that Gmail’s recent mail.</p>
               <div className="gmail-setup">
                 <div className="gmail-setup-head">
-                  <strong>Gmail connection setup</strong>
-                  <button type="button" className="text-link" onClick={() => setShowGmailSetup((v) => !v)} aria-expanded={showGmailSetup}>
-                    {showGmailSetup ? 'Hide steps' : 'One-time setup'}
-                  </button>
+                  <strong>Gmail connection{backendConfigured === false ? ' (one-time setup)' : ''}</strong>
+                  {backendConfigured === false && (
+                    <button type="button" className="text-link" onClick={() => setShowGmailSetup((v) => !v)} aria-expanded={showGmailSetup}>
+                      {showGmailSetup ? 'Hide steps' : 'Show steps'}
+                    </button>
+                  )}
                 </div>
-                {showGmailSetup && (
+                {backendConfigured === false && showGmailSetup && (
                   <div className="gmail-setup-body">
-                    <p>Browser-only sign-in needs your own free Google OAuth Client ID (a public identifier — no secret, nothing leaves this browser):</p>
+                    <p>The server backend is not configured yet, so Connect cannot reach Google. This is a one-time owner setup (about 10 minutes, free). Secret values go <strong>only</strong> into the Vercel dashboard — never into chat or this repo:</p>
                     <ol>
-                      <li>Open <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Cloud → Credentials</a> and create/select a project.</li>
-                      <li><a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noreferrer">Enable the Gmail API</a>.</li>
-                      <li>OAuth consent screen: External, app name <strong>Inbox Digest</strong>, scope <code>gmail.readonly</code>. If Testing, add your emails as test users.</li>
-                      <li>Credentials → Create OAuth client ID → Web application. Authorized JavaScript origins: <code>https://inbox-digest-wheat.vercel.app</code> and <code>http://localhost:5173</code>.</li>
-                      <li>Paste the Client ID here, Save, then tap Connect on each Gmail row.</li>
+                      <li><strong>Turso token store:</strong> create a free database at <a href="https://turso.tech" target="_blank" rel="noreferrer">turso.tech</a>, then copy its URL and create an auth token for it.</li>
+                      <li><a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noreferrer">Enable the Gmail API</a> in Google Cloud, then set the OAuth consent screen to External with scope <code>gmail.readonly</code>. If it stays in Testing mode, add your Gmail addresses as test users.</li>
+                      <li>Credentials → Create OAuth client ID → Web application. Authorized JavaScript origin: <code>https://inbox-digest-wheat.vercel.app</code>. Authorized redirect URI: <code>https://inbox-digest-wheat.vercel.app/api/auth/callback</code>.</li>
+                      <li>Generate two server keys on your own machine, for example with <code>openssl rand -hex 32</code> twice: one for <code>TOKEN_ENCRYPTION_KEY</code>, one for <code>SESSION_SECRET</code>.</li>
+                      <li>In Vercel: Project → Settings → Environment Variables → Production. Add <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, <code>TOKEN_ENCRYPTION_KEY</code>, <code>SESSION_SECRET</code>, <code>TURSO_DATABASE_URL</code> and <code>TURSO_AUTH_TOKEN</code>, then redeploy.</li>
                     </ol>
+                    {backendMissing.length > 0 && (
+                      <p>Still missing on the server: {backendMissing.map((name) => <code key={name}>{name}</code>).reduce((acc: React.ReactNode, el, idx) => (idx === 0 ? el : <>{acc}, {el}</>), null)}.</p>
+                    )}
                   </div>
                 )}
-                {/* env-configured builds show their Client ID as read-only note */}
-                <input
-                  type="text"
-                  value={clientIdInput}
-                  onChange={(e) => setClientIdInput(e.target.value)}
-                  placeholder="Paste your Google OAuth Client ID (…apps.googleusercontent.com)"
-                  aria-label="Google OAuth Client ID"
-                  autoComplete="off"
-                />
-                <button type="button" className="mini-pill" onClick={() => void saveClientId()}>Save Client ID</button>
-                <small className="gmail-setup-note">Stored only in this browser (localStorage). The sign-in token itself is never stored — it lives in memory and expires in about an hour, so you may need to tap Reconnect after that. A work/school Workspace mail (e.g. university) may be blocked by your organisation policy; personal Gmail works.</small>
+                {backendConfigured === true && (
+                  <p className="gmail-setup-note">Backend configured. Tap Connect on an account row (or Connect Gmail) — Google’s sign-in page opens, and after you approve read-only access the digest loads automatically.</p>
+                )}
+                {backendConfigured === null && (
+                  <p className="gmail-setup-note">Checking the Gmail backend…</p>
+                )}
+                <small className="gmail-setup-note">How it works: Google’s hosted sign-in page → the server exchanges the code for a refresh token → the token is stored encrypted (AES-256-GCM) in Turso → mail loads with that token, so there is no hourly reconnect. Removing an account deletes its stored token. If the Google consent app stays in Testing mode, Google expires refresh tokens after 7 days, so reconnect about once a week; publishing the consent screen avoids that. A work/school Workspace mail may be blocked by organisation policy; personal Gmail works.</small>
               </div>
               <div className="add-account-row">
                 <input type="email" value={newAccountEmail} onChange={(e) => setNewAccountEmail(e.target.value)} placeholder="you@example.com" aria-label="New account email" />
