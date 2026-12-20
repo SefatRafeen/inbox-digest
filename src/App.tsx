@@ -469,7 +469,7 @@ export default function App() {
                       <li>Open <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Cloud → Credentials</a> and create/select a project.</li>
                       <li><a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noreferrer">Enable the Gmail API</a>.</li>
                       <li>OAuth consent screen: External, app name <strong>Inbox Digest</strong>, scope <code>gmail.readonly</code>. If Testing, add your emails as test users.</li>
-                      <li>Credentials → Create OAuth client ID → Web application. Authorized JavaScript origins: <code>https://wheat.vercel.app</code> and <code>http://localhost:5173</code>.</li>
+                      <li>Credentials → Create OAuth client ID → Web application. Authorized JavaScript origins: <code>https://inbox-digest-wheat.vercel.app</code> and <code>http://localhost:5173</code>.</li>
                       <li>Paste the Client ID here, Save, then tap Connect on each Gmail row.</li>
                     </ol>
                   </div>

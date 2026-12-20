@@ -4,7 +4,7 @@ A standalone web version of the Inbox Digest widget app: urgent and important
 email grouped into action cards, with a gear Settings button, an Accounts
 filter, and Friends'-Birthdays-style Themes (4 Effects + 14 Colours).
 
-Live: https://wheat.vercel.app
+Live: https://inbox-digest-wheat.vercel.app
 
 ## Why the Wabi widget and this web page connect differently
 
@@ -37,7 +37,7 @@ commit one**). Do this once:
    *Testing* mode, add your own email address(es) as **test users**.
 4. **Credentials → Create credentials → OAuth client ID → Web application.**
    Under **Authorized JavaScript origins** add:
-   - `https://wheat.vercel.app`
+   - `https://inbox-digest-wheat.vercel.app`
    - `http://localhost:5173` (for local dev)
 5. Copy the Client ID (ends in `.apps.googleusercontent.com`) and paste it in
    this app: **Settings (gear) → Accounts → Gmail connection setup → Save
