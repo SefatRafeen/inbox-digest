@@ -22,3 +22,8 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Env files (Client ID belongs in Vercel env / user browser, never committed)
+.env
+.env.*
+!.env.example

@@ -4,6 +4,11 @@ import { THEME_IDS, THEME_META } from './themes';
 import { dateLabel, defaultReply, itemAccountMatches, messageTitle, normalizeMessage, priorityLabel, vibrate } from './model';
 import { useDigestState } from './store';
 import { ButtonGlyph, DigestIcon, GearIcon } from './icons';
+import {
+  connectGmail, dropConnection, fetchAccountMessages, fetchProfile, getConnection,
+  getStoredClientId, registerConnection, resolveClientId, setStoredClientId,
+  type GmailConnectionInfo,
+} from './gmail';
 
 const EFFECTS = [
   { id: 'default' as const, name: 'Default', copy: 'Inbox as it is now — structure, design and colours' },
@@ -94,6 +99,14 @@ export default function App() {
   const [panel, setPanel] = useState<'add' | 'import' | null>(null);
   const [newAccountEmail, setNewAccountEmail] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  // Gmail browser connections: token lives in gmail.ts memory only; here we
+  // keep just {email, expiresAt} for status dots/labels.
+  const [connections, setConnections] = useState<Record<string, GmailConnectionInfo>>({});
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [syncErrors, setSyncErrors] = useState<Record<string, string>>({});
+  const [clientIdInput, setClientIdInput] = useState(() => getStoredClientId());
+  const [showGmailSetup, setShowGmailSetup] = useState(false);
+  const [pendingConnectId, setPendingConnectId] = useState<string | null>(null);
 
   const patch = (p: Partial<DigestState>) => setState((s) => ({ ...s, ...p }));
   const setMessages = (messages: Message[]) => patch({ messages });
@@ -117,7 +130,7 @@ export default function App() {
   const entries = useMemo(
     () => state.messages.filter((m) => !m.removed && itemAccountMatches(m, selectedIds))
       .slice()
-      .sort((a, b) => a.priority - b.priority || a.subject.localeCompare(b.subject)),
+      .sort((a, b) => a.priority - b.priority || (b.sentAt || b.receivedAt).localeCompare(a.sentAt || a.receivedAt) || a.subject.localeCompare(b.subject)),
     [state.messages, selectedIds.join(',')],
   );
   const pending = useMemo(() => entries.filter((m) => !m.reviewed), [entries]);
@@ -146,6 +159,9 @@ export default function App() {
 
   const removeAccount = (id: string) => {
     vibrate([8, 30, 8]);
+    dropConnection(id);
+    setConnections((prev) => { const next = { ...prev }; delete next[id]; return next; });
+    setSyncErrors((prev) => { const next = { ...prev }; delete next[id]; return next; });
     patch({
       accounts: state.accounts.filter((a) => a.id !== id),
       selectedAccountIds: selectedIds.filter((x) => x !== id),
@@ -158,6 +174,109 @@ export default function App() {
     const account: EmailAccount = { id: `local-${Date.now()}`, email, label: `Gmail · ${email}` };
     patch({ accounts: [...state.accounts, account] });
     setNewAccountEmail('');
+  };
+
+  const setAccountError = (id: string, msg: string) =>
+    setSyncErrors((prev) => (msg ? { ...prev, [id]: msg } : { ...prev, [id]: '' }));
+
+  const boundAccountForEmail = (clicked: EmailAccount, realEmail: string): EmailAccount => {
+    if ((clicked.email || '').trim().toLowerCase() === realEmail) return clicked;
+    const existing = state.accounts.find((a) => (a.email || '').trim().toLowerCase() === realEmail);
+    if (existing) return existing;
+    return { id: `gmail-${realEmail.replace(/[^a-z0-9]+/gi, '-')}`, email: realEmail, label: `Gmail · ${realEmail}` };
+  };
+
+  const syncAccount = async (bound: EmailAccount, accessToken: string) => {
+    const fetched = await fetchAccountMessages(accessToken, bound);
+    setState((prev) => {
+      const accounts = prev.accounts.some((a) => a.id === bound.id) ? prev.accounts : [...prev.accounts, bound];
+      const localById = new Map(prev.messages.map((m) => [m.id, m]));
+      const mergedFetched = fetched.map((m) => {
+        const old = localById.get(m.id);
+        return old
+          ? { ...m, reviewed: old.reviewed, removed: old.removed, draft: old.draft || m.draft, decisionSummary: old.decisionSummary || m.decisionSummary, suggestions: old.suggestions?.length ? old.suggestions : m.suggestions }
+          : m;
+      });
+      const fetchedIds = new Set(mergedFetched.map((m) => m.id));
+      const kept = prev.messages.filter((m) => !(m.sourceAccountId === bound.id && m.id.startsWith('gmail-') && !fetchedIds.has(m.id)));
+      const keptIds = new Set(kept.map((m) => m.id));
+      return { ...prev, accounts, messages: [...kept, ...mergedFetched.filter((m) => !keptIds.has(m.id))] };
+    });
+    return fetched.length;
+  };
+
+  const connectAccount = async (account: EmailAccount) => {
+    const clientId = resolveClientId();
+    if (!clientId) {
+      setPendingConnectId(account.id);
+      setShowGmailSetup(true);
+      setSettingsView('accounts');
+      setAccountError(account.id, 'Paste your Google Client ID in the Gmail setup box below, tap Save, then Connect again.');
+      return;
+    }
+    vibrate(8);
+    setSyncingId(account.id);
+    setAccountError(account.id, '');
+    try {
+      const { accessToken, expiresAt } = await connectGmail(clientId, account.email || undefined);
+      const profile = await fetchProfile(accessToken);
+      const realEmail = profile.emailAddress;
+      const bound = boundAccountForEmail(account, realEmail);
+      registerConnection(bound.id, accessToken, realEmail, expiresAt);
+      setConnections((prev) => ({ ...prev, [bound.id]: { email: realEmail, expiresAt } }));
+      const count = await syncAccount(bound, accessToken);
+      vibrate([10, 40, 10]);
+      setFeedback(`Gmail connected — ${count} recent item${count === 1 ? '' : 's'} loaded.`);
+    } catch (e) {
+      setAccountError(account.id, e instanceof Error ? e.message : 'Gmail connection failed. Try again.');
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const saveClientId = async () => {
+    vibrate(10);
+    setStoredClientId(clientIdInput);
+    setFeedback('Google Client ID saved in this browser only.');
+    const pendingId = pendingConnectId;
+    setPendingConnectId(null);
+    if (pendingId && resolveClientId()) {
+      const target = state.accounts.find((a) => a.id === pendingId) || state.accounts[0];
+      if (target) void connectAccount(target);
+    }
+  };
+
+  const refreshAll = async () => {
+    const live = state.accounts.filter((a) => connections[a.id]);
+    if (!live.length) {
+      setFeedback('No Gmail is connected yet. Tap Connect Gmail first.');
+      return;
+    }
+    vibrate(8);
+    for (const account of live) {
+      const conn = getConnection(account.id);
+      if (!conn) {
+        setAccountError(account.id, 'This connection expired. Tap Reconnect for this account.');
+        continue;
+      }
+      setSyncingId(account.id);
+      setAccountError(account.id, '');
+      try {
+        const count = await syncAccount(account, conn.accessToken);
+        setFeedback(`Refreshed ${account.email || account.label} — ${count} items.`);
+      } catch (e) {
+        setAccountError(account.id, e instanceof Error ? e.message : 'Refresh failed. Tap Reconnect.');
+      } finally {
+        setSyncingId(null);
+      }
+    }
+  };
+
+  const hasLiveConnection = state.accounts.some((a) => connections[a.id] && getConnection(a.id));
+  const connectPrimary = () => {
+    const target = state.accounts[0];
+    if (target) void connectAccount(target);
+    else { setShowGmailSetup(true); setSettingsView('accounts'); }
   };
 
   const allVisibleCount = state.messages.filter((m) => !m.removed).length;
@@ -173,7 +292,7 @@ export default function App() {
   const statusCopy = {
     clear: { title: 'All clear', copy: 'Nothing in your recent inbox needs your attention.' },
     filtered: { title: 'No emails from selected accounts', copy: 'Nothing from the selected email accounts is in your digest right now.' },
-    empty: { title: 'Nothing here yet', copy: 'Add an item manually or import JSON to try the digest. Everything stays in this browser — localStorage only.' },
+    empty: { title: 'Connect your Gmail', copy: 'Sign in with Gmail and your recent important mail will load here, grouped Urgent / Important and sorted by time. Read-only — nothing is stored on a server.' },
   } as const;
 
   const openDetail = (id: string) => setDetailId(id);
@@ -185,6 +304,7 @@ export default function App() {
     return (
       <DetailView
         item={detailItem}
+        accountEmail={state.accounts.find((a) => a.id === detailItem.sourceAccountId)?.email || ''}
         rootClass={rootClass}
         onBack={() => setDetailId(null)}
         onUpdate={(p) => updateMessage(detailItem.id, p)}
@@ -206,8 +326,15 @@ export default function App() {
               <h1>Inbox digest</h1>
               <p className="swipe-hint">Swipe either way to dismiss.</p>
               <div className="add-import-bar">
-                <button type="button" className="mini-pill" onClick={() => { vibrate(8); setPanel('add'); }}>+ Add item</button>
-                <button type="button" className="mini-pill alt" onClick={() => { vibrate(8); setPanel('import'); }}>Import JSON</button>
+                <button type="button" className="mini-pill" disabled={!!syncingId} onClick={() => { vibrate(8); void connectPrimary(); }}>
+                  {syncingId ? 'Connecting…' : hasLiveConnection ? 'Connect another Gmail' : 'Connect Gmail'}
+                </button>
+                <button type="button" className="mini-pill alt" disabled={!!syncingId} onClick={() => { vibrate(8); void refreshAll(); }}>Refresh</button>
+              </div>
+              <div className="secondary-links">
+                <button type="button" className="text-link" onClick={() => { vibrate(6); setPanel('add'); }}>Add item manually</button>
+                <span aria-hidden="true">·</span>
+                <button type="button" className="text-link" onClick={() => { vibrate(6); setPanel('import'); }}>Import JSON</button>
               </div>
             </header>
 
@@ -218,10 +345,18 @@ export default function App() {
                   <h2>{statusCopy[phase].title}</h2>
                   <p>{statusCopy[phase].copy}</p>
                   {phase === 'empty' && (
-                    <div className="empty-actions">
-                      <button type="button" className="mini-pill" onClick={() => setPanel('add')}>+ Add your first item</button>
-                      <button type="button" className="mini-pill alt" onClick={() => setPanel('import')}>Import JSON</button>
-                    </div>
+                    <>
+                      <div className="empty-actions">
+                        <button type="button" className="mini-pill" disabled={!!syncingId} onClick={() => { vibrate(8); void connectPrimary(); }}>
+                          {syncingId ? 'Connecting…' : 'Connect Gmail'}
+                        </button>
+                      </div>
+                      <div className="secondary-links centered">
+                        <button type="button" className="text-link" onClick={() => setPanel('add')}>Add item manually</button>
+                        <span aria-hidden="true">·</span>
+                        <button type="button" className="text-link" onClick={() => setPanel('import')}>Import JSON</button>
+                      </div>
+                    </>
                   )}
                 </div>
               </section>
@@ -252,7 +387,7 @@ export default function App() {
         <aside className="side-preview" aria-label="Compact tile preview">
           <CompactTile
             pendingCount={pending.length}
-            statusText={phase === 'empty' ? 'Waiting for email access' : phase === 'filtered' ? 'No emails here' : null}
+            statusText={phase === 'empty' ? 'Connect Gmail to start' : phase === 'filtered' ? 'No emails here' : null}
           />
           <p className="side-note">
             Compact tile preview — the same live count as the digest, with the same theme.
@@ -294,13 +429,63 @@ export default function App() {
                         <span className="account-copy"><span className="account-name">{a.email || a.label}</span>{!a.email && <small>Connected account</small>}</span>
                         <span className="account-count">{accountCount(a.id)}</span>
                       </button>
+                      <button
+                        type="button"
+                        className="account-connect"
+                        disabled={syncingId === a.id}
+                        onClick={() => void connectAccount(a)}
+                        aria-label={`${connections[a.id] ? 'Reconnect' : 'Connect'} ${a.email || a.label} with Gmail`}
+                      >
+                        {syncingId === a.id ? '…' : connections[a.id] ? 'Reconnect' : 'Connect'}
+                      </button>
                       <button type="button" className="account-remove" aria-label={`Remove ${a.email || a.label}`} title="Remove this local account label" onClick={() => removeAccount(a.id)}>×</button>
                     </div>
                   );
                 })}
               </div>
               {state.accounts.length === 0 && <p className="accounts-note">No email accounts are added yet. Add one below, or stay on All.</p>}
-              <p className="accounts-note">Accounts here are local labels for filtering only. Selecting one or more emails shows only those accounts&apos; items — hidden, not deleted. Unchecking the last selected email returns to All. Items with no source account show in All only.</p>
+              {state.accounts.map((a) => {
+                const conn = connections[a.id];
+                const err = syncErrors[a.id];
+                if (!conn && !err) return null;
+                return (
+                  <p key={a.id} className={`sync-status${err ? ' is-error' : ''}`} role="status">
+                    {a.email || a.label}: {err || (conn ? `Connected as ${conn.email} — tap Refresh in the digest to reload. Tokens expire in about an hour; reconnect then.` : '')}
+                  </p>
+                );
+              })}
+              <p className="accounts-note">Selecting one or more emails shows only those accounts&apos; items — hidden, not deleted. Unchecking the last selected email returns to All. Items with no source account show in All only. Tap Connect on a row to sign in with that Gmail (read-only).</p>
+              <div className="gmail-setup">
+                <div className="gmail-setup-head">
+                  <strong>Gmail connection setup</strong>
+                  <button type="button" className="text-link" onClick={() => setShowGmailSetup((v) => !v)} aria-expanded={showGmailSetup}>
+                    {showGmailSetup ? 'Hide steps' : 'One-time setup'}
+                  </button>
+                </div>
+                {showGmailSetup && (
+                  <div className="gmail-setup-body">
+                    <p>Browser-only sign-in needs your own free Google OAuth Client ID (a public identifier — no secret, nothing leaves this browser):</p>
+                    <ol>
+                      <li>Open <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Cloud → Credentials</a> and create/select a project.</li>
+                      <li><a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noreferrer">Enable the Gmail API</a>.</li>
+                      <li>OAuth consent screen: External, app name <strong>Inbox Digest</strong>, scope <code>gmail.readonly</code>. If Testing, add your emails as test users.</li>
+                      <li>Credentials → Create OAuth client ID → Web application. Authorized JavaScript origins: <code>https://wheat.vercel.app</code> and <code>http://localhost:5173</code>.</li>
+                      <li>Paste the Client ID here, Save, then tap Connect on each Gmail row.</li>
+                    </ol>
+                  </div>
+                )}
+                {/* env-configured builds show their Client ID as read-only note */}
+                <input
+                  type="text"
+                  value={clientIdInput}
+                  onChange={(e) => setClientIdInput(e.target.value)}
+                  placeholder="Paste your Google OAuth Client ID (…apps.googleusercontent.com)"
+                  aria-label="Google OAuth Client ID"
+                  autoComplete="off"
+                />
+                <button type="button" className="mini-pill" onClick={() => void saveClientId()}>Save Client ID</button>
+                <small className="gmail-setup-note">Stored only in this browser (localStorage). The sign-in token itself is never stored — it lives in memory and expires in about an hour, so you may need to tap Reconnect after that. A work/school Workspace mail (e.g. university) may be blocked by your organisation policy; personal Gmail works.</small>
+              </div>
               <div className="add-account-row">
                 <input type="email" value={newAccountEmail} onChange={(e) => setNewAccountEmail(e.target.value)} placeholder="you@example.com" aria-label="New account email" />
                 <button type="button" className="mini-pill" onClick={addAccount}>Add account</button>
@@ -374,8 +559,9 @@ function exportJson(state: DigestState) {
   URL.revokeObjectURL(url);
 }
 
-function DetailView({ item, rootClass, onBack, onUpdate, onDelete }: {
+function DetailView({ item, accountEmail, rootClass, onBack, onUpdate, onDelete }: {
   item: Message;
+  accountEmail?: string;
   rootClass: string;
   onBack: () => void;
   onUpdate: (p: Partial<Message>) => void;
@@ -441,10 +627,11 @@ function DetailView({ item, rootClass, onBack, onUpdate, onDelete }: {
               <div><dt>to:</dt><dd>{item.to || 'Unavailable'}</dd></div>
               <div><dt>date:</dt><dd>{date ? <time dateTime={date}>{dateLabel(date, item.timezone, true)}</time> : 'Unavailable'}</dd></div>
               <div><dt>subject:</dt><dd>{item.subject || '(No subject)'}</dd></div>
+              <div><dt>account:</dt><dd>{accountEmail || 'Unknown account'}</dd></div>
             </dl>
             <p>{item.body || 'The original email text is unavailable here.'}</p>
             {item.sourceURL && /^https:\/\//i.test(item.sourceURL) && (
-              <a href={item.sourceURL} target="_blank" rel="noreferrer">Open in mail</a>
+              <a href={item.sourceURL} target="_blank" rel="noreferrer">{item.sourceURL.includes('mail.google.com') ? 'Open in Gmail' : 'Open in mail'}</a>
             )}
           </section>
         </article>

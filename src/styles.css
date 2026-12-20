@@ -342,3 +342,32 @@ button.account-row:active{transform:scale(.99)}
   .tile-counts dd{order:-1;display:grid;place-items:center;flex:none;width:48px;height:48px;margin:0;border:2px solid #111;border-radius:13px;background:#ffec47;color:#111;font:800 25px/1 Arial,sans-serif;font-variant-numeric:tabular-nums;box-shadow:3px 3px 0 #111}
   .side-preview .tile-status{align-items:flex-start;font-size:12px}
 }
+/* Gmail connect controls (browser-only sign-in) */
+.secondary-links{display:flex;gap:6px;align-items:center;margin-top:8px;position:relative;z-index:2;font-size:13px}
+.secondary-links.centered{justify-content:center}
+.text-link{background:none;border:none;padding:2px 2px;color:inherit;font:inherit;font-weight:700;text-decoration:underline;text-underline-offset:3px;cursor:pointer;opacity:.85}
+.text-link:hover{opacity:1}
+.account-connect{flex:none;min-height:34px;padding:6px 12px;border:2px solid #111;border-radius:999px;background:#ffec47;color:#111;font-size:12px;font-weight:900;box-shadow:2px 2px 0 #111;cursor:pointer;transition:transform .18s cubic-bezier(.34,1.56,.64,1)}
+.account-connect:active{transform:scale(.94)}
+.account-connect:disabled{opacity:.6;cursor:wait}
+.mini-pill:disabled{opacity:.65;cursor:wait}
+.sync-status{margin:8px 2px 0;font-size:12px;line-height:1.45;color:var(--muted,#4b4b45)}
+.sync-status.is-error{color:#b00020;font-weight:700}
+.effect-samsung .sync-status{color:#c9d1d9}
+.effect-samsung .sync-status.is-error{color:#ff8a80}
+.gmail-setup{margin-top:14px;padding:14px;border:2px solid #111;border-radius:16px;background:#fff9e9;color:#111;box-shadow:3px 3px 0 #111}
+.gmail-setup-head{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.gmail-setup-head strong{font-size:14px}
+.gmail-setup-body{margin-top:10px;font-size:13px;line-height:1.55}
+.gmail-setup-body ol{margin:8px 0 0 18px;padding:0;display:grid;gap:6px}
+.gmail-setup-body code{font-size:12px;background:rgb(0 0 0/.07);padding:1px 5px;border-radius:6px;word-break:break-all}
+.gmail-setup-body a{text-decoration:underline;text-underline-offset:2px}
+.gmail-setup input{width:100%;margin:12px 0 10px;padding:10px 12px;border:2px solid #111;border-radius:12px;background:#fff;color:#111;font-size:13px}
+.gmail-setup-note{display:block;margin-top:10px;font-size:11.5px;line-height:1.5;color:#4b4b45}
+.effect-cute-apple .account-connect{background:#fff;color:#111;border-color:rgb(0 0 0/.12);box-shadow:0 4px 12px rgb(0 0 0/.12)}
+.effect-cute-apple .gmail-setup{background:#fff;border-color:rgb(0 0 0/.1);box-shadow:0 8px 24px rgb(0 0 0/.08)}
+.effect-samsung .account-connect{background:rgb(255 255 255/.12);border-color:rgb(255 255 255/.2);color:#f2f5f9;box-shadow:none}
+.effect-samsung .gmail-setup{background:rgb(255 255 255/.06);border-color:rgb(255 255 255/.14);box-shadow:none;color:#f2f5f9}
+.effect-samsung .gmail-setup input{background:#121212;border-color:rgb(255 255 255/.2);color:#f2f5f9}
+.effect-samsung .gmail-setup-body code{background:rgb(255 255 255/.12)}
+.effect-samsung .gmail-setup-note{color:#c9d1d9}
