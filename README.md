@@ -37,9 +37,7 @@ set once in Vercel.
 > **Data-less repo.** This repository contains **no email data and no
 > credentials** — no subjects, senders, summaries, bodies, message ids,
 > tokens, client secrets, or database credentials. It starts empty until
-> *you* sign in. The two email addresses shown on first open
-> (`sefat.rafeen@gmail.com`, `2511557@iub.edu.bd`) are removable local
-> sample labels only, so the Accounts list looks the same at first open.
+> *you* sign in: no accounts are connected or seeded by default.
 
 ## One-time backend setup (app owner, about 10 minutes, free)
 
@@ -92,6 +90,14 @@ the consent screen avoids that; Google may then require verification for
 the sensitive `gmail.readonly` scope. A university/work **Workspace**
 account may also be blocked by your organisation's OAuth policy — personal
 Gmail works.
+
+### Sharing the public link
+
+If you share this app's link with other people, a Google consent screen
+left in **Testing** mode only allows listed test users to authorize. To
+let any visitor connect their own Gmail, publish the consent screen to
+production. Until Google's sensitive-scope verification is complete,
+visitors may see Google's unverified-app warning.
 
 ## Security notes
 
@@ -210,7 +216,7 @@ src/
   styles.css   # retro board + effect/colour themes (widget parity)
   themes.ts    # 14 colour themes + meta
   model.ts     # titles, priority, dates, filtering, item normalization
-  store.ts     # localStorage state + removable sample account labels
+  store.ts     # localStorage state (starts with no accounts)
   icons.tsx    # inline SVG icons (no icon dependency)
   types.ts     # message/account/effect/theme types
 ```
