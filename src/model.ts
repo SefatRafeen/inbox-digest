@@ -1,4 +1,4 @@
-import type { Message, MessageKind } from './types';
+import type { AttachmentRef, Message, MessageKind } from './types';
 
 export const messageTitle = (item: Message) => item.title || item.subject || item.sender;
 export const priorityLabel = (item: Message) => (item.priority === 1 ? 'Urgent' : 'Important');
@@ -32,6 +32,21 @@ export function itemAccountMatches(item: Message, selected: string[]) {
   return !!item.sourceAccountId && selected.includes(item.sourceAccountId);
 }
 
+/**
+ * Stable identity for a sender, used by Mute sender: the email address when
+ * the From header has one ("Name <a@b.c>"), otherwise the trimmed sender text.
+ * `key` is the lower-cased match value stored in mutedSenders; `label` is
+ * what Settings shows.
+ */
+export function senderIdentity(sender: string): { key: string; label: string } {
+  const raw = (sender || '').trim();
+  const match = raw.match(/<([^>]+)>/);
+  const email = (match ? match[1] : raw.includes('@') ? raw : '').trim().toLowerCase();
+  return email
+    ? { key: email, label: email }
+    : { key: raw.toLowerCase(), label: raw || 'Unknown sender' };
+}
+
 export function vibrate(pattern: number | number[] = 8) {
   try {
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) navigator.vibrate(pattern);
@@ -51,6 +66,25 @@ export function normalizeMessage(raw: unknown, fallbackAccountId = ''): Message 
   const priorityRaw = typeof r.priority === 'number' && Number.isFinite(r.priority) ? Math.round(r.priority) : 5;
   const suggestions = Array.isArray(r.suggestions)
     ? [...new Set(r.suggestions.filter((s): s is string => typeof s === 'string').map((s) => s.trim()).filter(Boolean))].slice(0, 3)
+    : [];
+  const labels = Array.isArray(r.labels)
+    ? r.labels.filter((l): l is string => typeof l === 'string')
+    : [];
+  const attachments: AttachmentRef[] = Array.isArray(r.attachments)
+    ? r.attachments
+        .map((a) => {
+          if (!a || typeof a !== 'object') return null;
+          const o = a as Record<string, unknown>;
+          const filename = str(o.filename, 200).trim();
+          if (!filename) return null;
+          return {
+            filename,
+            mimeType: str(o.mimeType, 100) || 'application/octet-stream',
+            size: typeof o.size === 'number' && Number.isFinite(o.size) ? o.size : 0,
+          };
+        })
+        .filter((a): a is AttachmentRef => !!a)
+        .slice(0, 10)
     : [];
   return {
     id: str(r.id, 200) || `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -75,6 +109,11 @@ export function normalizeMessage(raw: unknown, fallbackAccountId = ''): Message 
     draft: str(r.draft, 6000),
     reviewed: r.reviewed === true,
     removed: false,
+    unread: typeof r.unread === 'boolean' ? r.unread : labels.includes('UNREAD'),
+    pinned: r.pinned === true,
+    snoozeUntil: str(r.snoozeUntil, 60),
+    remindAt: str(r.remindAt, 60),
+    attachments,
     sourceAccountId: str(r.sourceAccountId, 200) || fallbackAccountId,
   };
 }

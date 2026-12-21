@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { DigestState, EmailAccount, Message, MessageKind } from './types';
+import type { DigestState, EmailAccount, Message } from './types';
 import { THEME_IDS, THEME_META } from './themes';
-import { dateLabel, defaultReply, itemAccountMatches, messageTitle, normalizeMessage, priorityLabel, vibrate } from './model';
+import { dateLabel, defaultReply, itemAccountMatches, messageTitle, normalizeMessage, priorityLabel, senderIdentity, vibrate } from './model';
 import { useDigestState } from './store';
 import { ButtonGlyph, DigestIcon, GearIcon } from './icons';
+import { account } from './lib/appwrite';
 import {
-  disconnectBackendAccount, fetchBackendDigest, fetchBackendStatus, startBackendConnect,
-  type BackendDigest,
+  bindAppwriteUser, connectUrlFor, disconnectBackendAccount, fetchBackendDigest, fetchBackendStatus,
+  fetchUserState, saveUserState,
+  type BackendDigest, type UserDigestStateBlob,
 } from './gmail';
 
 const EFFECTS = [
@@ -16,7 +18,38 @@ const EFFECTS = [
   { id: 'samsung' as const, name: 'Darkish', copy: 'One UI: rounded cards, bottom actions, spring motion' },
 ];
 
-function InboxRows({ items, open, onDismiss }: { items: Message[]; open: (id: string) => void; onDismiss?: (id: string) => void }) {
+const GMAIL_REDIRECT_FLAG = 'inbox-digest-gmail-redirect';
+
+function snoozeISO(days: number) {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  d.setHours(9, 0, 0, 0);
+  return d.toISOString();
+}
+
+/** Day-before 9 AM local time for a due date (date-only or ISO). */
+function remindISOFor(dueAt: string) {
+  const base = dueAt.length === 10 ? new Date(`${dueAt}T12:00:00`) : new Date(dueAt);
+  if (Number.isNaN(base.getTime())) return '';
+  const d = new Date(base);
+  d.setDate(d.getDate() - 1);
+  d.setHours(9, 0, 0, 0);
+  return d.toISOString();
+}
+
+function isSnoozedNow(item: Message, nowMs: number) {
+  if (!item.snoozeUntil) return false;
+  const until = Date.parse(item.snoozeUntil);
+  return Number.isFinite(until) && until > nowMs;
+}
+
+function InboxRows({ items, open, onDismiss, onToggleRemind, onBringBack }: {
+  items: Message[];
+  open: (id: string) => void;
+  onDismiss?: (id: string) => void;
+  onToggleRemind?: (id: string) => void;
+  onBringBack?: (id: string) => void;
+}) {
   const swipeStart = useRef<{ x: number; y: number; pointerId: number; id: string } | null>(null);
   const suppressClickUntil = useRef(0);
   const [drag, setDrag] = useState<{ id: string; x: number } | null>(null);
@@ -47,6 +80,7 @@ function InboxRows({ items, open, onDismiss }: { items: Message[]; open: (id: st
       {items.map((item, i) => {
         const title = messageTitle(item);
         const subtitle = (item.reason || '').trim() || (item.summary || '').trim();
+        const showChips = !!onBringBack || (!!onToggleRemind && !!item.dueAt);
         return (
           <li key={item.id} style={{ animationDelay: `${Math.min(i, 10) * 35}ms` }}>
             <div className="row-wrap" data-dragging={drag?.id === item.id} style={{ transform: `translateX(${drag?.id === item.id ? drag.x : 0}px)` }}>
@@ -64,6 +98,25 @@ function InboxRows({ items, open, onDismiss }: { items: Message[]; open: (id: st
                   {subtitle && subtitle !== title && <span className="row-subtitle" title={subtitle}>{subtitle}</span>}
                 </span>
               </button>
+              {showChips && (
+                <div className="row-chips">
+                  {onBringBack && (
+                    <button type="button" className="row-chip" onClick={() => { vibrate(8); onBringBack(item.id); }}>
+                      Bring back now
+                    </button>
+                  )}
+                  {onToggleRemind && item.dueAt && (
+                    <button
+                      type="button"
+                      className={`row-chip${item.remindAt ? ' is-set' : ''}`}
+                      aria-pressed={!!item.remindAt}
+                      onClick={() => { vibrate(8); onToggleRemind(item.id); }}
+                    >
+                      {item.remindAt ? `Remind set · ${dateLabel(item.remindAt, item.timezone)}` : 'Remind day before'}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </li>
         );
@@ -89,24 +142,29 @@ function CompactTile({ pendingCount, statusText }: { pendingCount: number; statu
   );
 }
 
-export default function App() {
-  const [state, setState] = useDigestState();
+type SignedInUser = { id: string; email: string };
+
+function Digest({ user }: { user: SignedInUser }) {
+  const [state, setState] = useDigestState(user.id);
   const [settingsView, setSettingsView] = useState<'home' | 'accounts' | 'themes' | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [undoId, setUndoId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
-  const [panel, setPanel] = useState<'add' | 'import' | null>(null);
-  const [newAccountEmail, setNewAccountEmail] = useState('');
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [query, setQuery] = useState('');
+  const [unreadOnly, setUnreadOnly] = useState(false);
   // Backend Gmail connection: tokens live only on the server (encrypted in
   // Turso). Here we keep just the configured flag + connected emails from
   // /api/auth/status, plus per-account error strings for the rows.
+  const [booting, setBooting] = useState(true);
   const [backendConfigured, setBackendConfigured] = useState<boolean | null>(null);
   const [backendMissing, setBackendMissing] = useState<string[]>([]);
   const [connectedEmails, setConnectedEmails] = useState<string[]>([]);
   const [syncingAll, setSyncingAll] = useState(false);
   const [syncErrors, setSyncErrors] = useState<Record<string, string>>({});
-  const [showGmailSetup, setShowGmailSetup] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [showRetry, setShowRetry] = useState(false);
+  const serverStateReady = useRef(false);
+  const serverBlob = useRef<UserDigestStateBlob | null>(null);
 
   const patch = (p: Partial<DigestState>) => setState((s) => ({ ...s, ...p }));
   const setMessages = (messages: Message[]) => patch({ messages });
@@ -115,7 +173,7 @@ export default function App() {
 
   const dismiss = (id: string) => {
     if (!state.messages.some((m) => m.id === id && !m.removed)) { setFeedback('Could not dismiss this email.'); setUndoId(null); return; }
-    updateMessage(id, { reviewed: true });
+    updateMessage(id, { reviewed: true, snoozeUntil: '' });
     setUndoId(id);
     setFeedback('Moved to Dismissed.');
   };
@@ -126,17 +184,85 @@ export default function App() {
     setFeedback('Restored to inbox.');
   };
 
+  const togglePin = (id: string) => {
+    const item = state.messages.find((m) => m.id === id);
+    if (!item) return;
+    vibrate(8);
+    updateMessage(id, { pinned: !item.pinned });
+    setFeedback(item.pinned ? 'Unpinned.' : 'Pinned to the top.');
+  };
+  const snoozeItem = (id: string, untilISO: string) => {
+    vibrate(8);
+    updateMessage(id, { snoozeUntil: untilISO, reviewed: false });
+    setFeedback('Snoozed. It will come back on its own.');
+  };
+  const bringBack = (id: string) => {
+    vibrate(8);
+    updateMessage(id, { snoozeUntil: '', reviewed: false });
+    setFeedback('Back in your inbox.');
+  };
+  const toggleRemind = (id: string) => {
+    const item = state.messages.find((m) => m.id === id);
+    if (!item || !item.dueAt) return;
+    vibrate(8);
+    if (item.remindAt) {
+      updateMessage(id, { remindAt: '' });
+      setFeedback('Reminder cleared.');
+    } else {
+      updateMessage(id, { remindAt: remindISOFor(item.dueAt) });
+      setFeedback('Reminder set for the day before, 9 AM.');
+    }
+  };
+  const muteSender = (item: Message) => {
+    const identity = senderIdentity(item.sender);
+    vibrate([8, 30, 8]);
+    if (!state.mutedSenders.some((s) => s.toLowerCase() === identity.label.toLowerCase())) {
+      patch({ mutedSenders: [...state.mutedSenders, identity.label] });
+    }
+    setFeedback(`Muted ${identity.label}. Unmute any time in Settings > Accounts.`);
+  };
+  const unmuteSender = (label: string) => {
+    vibrate(8);
+    patch({ mutedSenders: state.mutedSenders.filter((s) => s !== label) });
+    setFeedback(`Unmuted ${label}.`);
+  };
+
   const selectedIds = state.selectedAccountIds ?? [];
+  const mutedKeys = useMemo(
+    () => new Set(state.mutedSenders.map((s) => s.toLowerCase())),
+    [state.mutedSenders],
+  );
   const entries = useMemo(
     () => state.messages.filter((m) => !m.removed && itemAccountMatches(m, selectedIds))
       .slice()
       .sort((a, b) => a.priority - b.priority || (b.sentAt || b.receivedAt).localeCompare(a.sentAt || a.receivedAt) || a.subject.localeCompare(b.subject)),
     [state.messages, selectedIds.join(',')],
   );
-  const pending = useMemo(() => entries.filter((m) => !m.reviewed), [entries]);
-  const dismissed = useMemo(() => entries.filter((m) => m.reviewed), [entries]);
+  const visibleEntries = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return entries.filter((m) => {
+      if (mutedKeys.has(senderIdentity(m.sender).key) || mutedKeys.has(senderIdentity(m.sender).label.toLowerCase())) return false;
+      if (unreadOnly && !m.unread) return false;
+      if (q) {
+        const hay = `${m.subject} ${m.sender} ${m.summary} ${m.reason} ${m.body}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [entries, mutedKeys, query, unreadOnly]);
+
+  const nowMs = Date.now();
+  const pendingAll = useMemo(() => visibleEntries.filter((m) => !m.reviewed), [visibleEntries]);
+  const snoozedItems = useMemo(() => pendingAll.filter((m) => isSnoozedNow(m, nowMs)), [pendingAll, nowMs]);
+  const activePending = useMemo(
+    () => pendingAll.filter((m) => !isSnoozedNow(m, nowMs)),
+    [pendingAll, nowMs],
+  );
+  const pinnedItems = useMemo(() => activePending.filter((m) => m.pinned), [activePending]);
+  const unpinnedPending = useMemo(() => activePending.filter((m) => !m.pinned), [activePending]);
+  const dismissed = useMemo(() => visibleEntries.filter((m) => m.reviewed), [visibleEntries]);
   const groups = (['Urgent', 'Important'] as const)
-    .map((label) => ({ label, items: pending.filter((item) => priorityLabel(item) === label) }))
+    .map((label) => ({ label, items: unpinnedPending.filter((item) => priorityLabel(item) === label) }))
     .filter((g) => g.items.length > 0);
 
   const accountSummary = selectedIds.length === 0
@@ -159,8 +285,8 @@ export default function App() {
 
   const removeAccount = (id: string) => {
     vibrate([8, 30, 8]);
-    const account = state.accounts.find((a) => a.id === id);
-    const email = (account?.email || '').trim().toLowerCase();
+    const accountRow = state.accounts.find((a) => a.id === id);
+    const email = (accountRow?.email || '').trim().toLowerCase();
     const wasConnected = !!email && connectedEmails.some((e) => e.toLowerCase() === email);
     if (wasConnected && email) {
       // Best-effort: delete the encrypted token server-side, then forget locally.
@@ -177,20 +303,35 @@ export default function App() {
         : state.messages,
     });
   };
-  const addAccount = () => {
-    const email = newAccountEmail.trim();
-    if (!email.includes('@')) return;
-    vibrate(10);
-    const account: EmailAccount = { id: `local-${Date.now()}`, email, label: `Gmail · ${email}` };
-    patch({ accounts: [...state.accounts, account] });
-    setNewAccountEmail('');
-  };
 
   const boundIdForEmail = (email: string, base: EmailAccount[]) => {
     const lower = email.trim().toLowerCase();
     const hit = base.find((a) => (a.email || '').trim().toLowerCase() === lower);
     if (hit) return hit.id;
     return `gmail-${lower.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`;
+  };
+
+  const applyServerBlob = (blob: UserDigestStateBlob | null) => {
+    if (!blob) return;
+    const dismissedSet = new Set(Array.isArray(blob.dismissedIds) ? blob.dismissedIds : []);
+    const pinnedSet = new Set(Array.isArray(blob.pinnedIds) ? blob.pinnedIds : []);
+    const snoozed = blob.snoozed && typeof blob.snoozed === 'object' ? blob.snoozed : {};
+    const reminded = blob.reminded && typeof blob.reminded === 'object' ? blob.reminded : {};
+    const dueOverrides = blob.dueOverrides && typeof blob.dueOverrides === 'object' ? blob.dueOverrides : {};
+    setState((prev) => ({
+      ...prev,
+      messages: prev.messages.map((m) => ({
+        ...m,
+        reviewed: dismissedSet.has(m.id),
+        pinned: pinnedSet.has(m.id),
+        snoozeUntil: typeof snoozed[m.id] === 'string' ? snoozed[m.id] : '',
+        remindAt: typeof reminded[m.id] === 'string' ? reminded[m.id] : '',
+        dueAt: typeof dueOverrides[m.id] === 'string' && dueOverrides[m.id] ? dueOverrides[m.id] : m.dueAt,
+      })),
+      mutedSenders: Array.isArray(blob.mutedSenders)
+        ? blob.mutedSenders.filter((s): s is string => typeof s === 'string')
+        : prev.mutedSenders,
+    }));
   };
 
   const applyDigestPayload = (payload: BackendDigest) => {
@@ -218,7 +359,18 @@ export default function App() {
           if (!normalized) return null;
           const old = localById.get(normalized.id);
           return old
-            ? { ...normalized, reviewed: old.reviewed, removed: old.removed, draft: old.draft || normalized.draft, decisionSummary: old.decisionSummary || normalized.decisionSummary, suggestions: old.suggestions?.length ? old.suggestions : normalized.suggestions }
+            ? {
+                ...normalized,
+                reviewed: old.reviewed,
+                removed: old.removed,
+                pinned: old.pinned,
+                snoozeUntil: old.snoozeUntil,
+                remindAt: old.remindAt,
+                dueAt: old.dueAt || normalized.dueAt,
+                draft: old.draft || normalized.draft,
+                decisionSummary: old.decisionSummary || normalized.decisionSummary,
+                suggestions: old.suggestions?.length ? old.suggestions : normalized.suggestions,
+              }
             : normalized;
         })
         .filter((m): m is Message => !!m);
@@ -236,60 +388,61 @@ export default function App() {
     });
   };
 
-  const loadBackendDigest = async () => {
+  const loadBackendDigest = async (announce = true) => {
     setSyncingAll(true);
     try {
       const payload = await fetchBackendDigest();
       applyDigestPayload(payload);
+      if (serverBlob.current) applyServerBlob(serverBlob.current);
       const count = payload.items.length;
-      setFeedback(`Gmail loaded — ${count} recent item${count === 1 ? '' : 's'}.`);
+      if (announce) setFeedback(`Gmail loaded — ${count} recent item${count === 1 ? '' : 's'}.`);
       return payload;
     } catch (e) {
-      setFeedback(e instanceof Error ? e.message : 'Refresh failed. Tap Connect Gmail again.');
+      if (announce) setFeedback(e instanceof Error ? e.message : 'Refresh failed. Please try again.');
       return null;
     } finally {
       setSyncingAll(false);
     }
   };
 
-  const beginConnect = (account?: EmailAccount) => {
-    vibrate(8);
-    if (backendConfigured === false) {
-      setShowGmailSetup(true);
-      setSettingsView('accounts');
-      setFeedback('Gmail backend is not configured yet — finish the one-time setup in Settings > Accounts, then tap Connect.');
-      return;
-    }
-    startBackendConnect(account?.email);
-  };
-
   const refreshAll = async () => {
     if (backendConfigured === false) {
-      setShowGmailSetup(true);
-      setSettingsView('accounts');
-      setFeedback('Gmail backend is not configured yet — see Settings > Accounts for the one-time setup.');
-      return;
-    }
-    if (!connectedEmails.length) {
-      setFeedback('No Gmail is connected yet. Tap Connect Gmail first.');
+      setLoadError('');
+      setFeedback('The mail service is not set up yet.');
       return;
     }
     vibrate(8);
     await loadBackendDigest();
   };
 
-  const hasLiveConnection = connectedEmails.length > 0;
-  const connectPrimary = () => beginConnect();
-
+  // Boot flow: bind this Appwrite user server-side, then either load the
+  // already-connected Gmail, or continue straight into Google's read-only
+  // sign-in for the signed-in account — no manual step in between.
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      const params = new URLSearchParams(window.location.search);
+      const authError = params.get('auth_error') || '';
+      const cleanParams = () => {
+        if ((params.get('connected') || authError) && window.history.replaceState) {
+          window.history.replaceState(null, '', window.location.pathname);
+        }
+      };
       try {
+        await bindAppwriteUser(user.id, user.email);
         const status = await fetchBackendStatus();
         if (cancelled) return;
         setBackendConfigured(status.configured);
         setBackendMissing(status.missing || []);
         setConnectedEmails(status.connectedAccounts || []);
+
+        if (!status.configured) {
+          cleanParams();
+          setBooting(false);
+          serverStateReady.current = true;
+          return;
+        }
+
         if (status.connectedAccounts.length) {
           setState((prev) => {
             let accounts = [...prev.accounts];
@@ -303,51 +456,107 @@ export default function App() {
             }
             return accounts.length === prev.accounts.length ? prev : { ...prev, accounts };
           });
+          try { sessionStorage.removeItem(GMAIL_REDIRECT_FLAG); } catch { /* ignore */ }
+          serverBlob.current = await fetchUserState();
+          if (cancelled) return;
+          await loadBackendDigest(false);
+          if (cancelled) return;
+          cleanParams();
+          setBooting(false);
+          serverStateReady.current = true;
+          return;
         }
-        const params = new URLSearchParams(window.location.search);
-        const connected = params.get('connected');
-        const authError = params.get('auth_error');
+
         if (authError) {
           const messages: Record<string, string> = {
-            backend_not_configured: 'Gmail backend is not configured yet — see Settings > Accounts for the one-time setup.',
-            invalid_state: 'Sign-in expired before finishing. Tap Connect Gmail again.',
-            missing_refresh_token: 'Google did not return a long-lived connection. Tap Connect Gmail again and allow access.',
-            google_error: 'Google sign-in was cancelled or denied. Tap Connect Gmail to try again.',
-            connect_failed: 'Gmail connection failed. Tap Connect Gmail again.',
-            missing_code: 'Google sign-in did not finish. Tap Connect Gmail again.',
+            backend_not_configured: 'The mail service is not set up yet.',
+            invalid_state: 'Sign-in expired before finishing. Please try again.',
+            missing_refresh_token: 'Google did not return a long-lived connection. Please try again and allow access.',
+            google_error: 'Google sign-in was cancelled or denied.',
+            connect_failed: 'Gmail connection failed. Please try again.',
+            missing_code: 'Google sign-in did not finish. Please try again.',
           };
-          setFeedback(messages[authError] || 'Gmail connection failed. Tap Connect Gmail again.');
+          setLoadError(messages[authError] || 'Gmail sign-in did not finish. Please try again.');
+          setShowRetry(true);
+          cleanParams();
+          setBooting(false);
+          serverStateReady.current = true;
+          return;
         }
-        if (connected || status.connectedAccounts.length) {
-          await loadBackendDigest();
+
+        // Not connected yet: continue into Google's hosted sign-in once,
+        // automatically. The flag stops a cancel loop corrupting the page;
+        // after a cancel the callback lands back here with auth_error set.
+        let alreadyTried = false;
+        try { alreadyTried = sessionStorage.getItem(GMAIL_REDIRECT_FLAG) === '1'; } catch { alreadyTried = false; }
+        if (!alreadyTried) {
+          try { sessionStorage.setItem(GMAIL_REDIRECT_FLAG, '1'); } catch { /* ignore */ }
+          window.location.href = connectUrlFor(user.email);
+          return;
         }
-        if (cancelled) return;
-        if ((connected || authError) && window.history.replaceState) {
-          window.history.replaceState(null, '', window.location.pathname);
-        }
+        setLoadError('Gmail sign-in did not finish. Please try again.');
+        setShowRetry(true);
+        setBooting(false);
+        serverStateReady.current = true;
       } catch {
-        if (!cancelled) setBackendConfigured(false);
+        if (cancelled) return;
+        setBackendConfigured(false);
+        setLoadError('Could not reach the mail service. Please try Refresh again.');
+        cleanParams();
+        setBooting(false);
+        serverStateReady.current = true;
       }
     })();
     return () => { cancelled = true; };
-    // Runs once on mount; helpers read the latest state through functional updates.
+    // Runs once on mount for this signed-in user.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Mirror per-user state (dismissals, pins, snoozes, reminders, manual
+  // deadlines, muted senders) to the server copy in Turso, debounced.
+  // Before that first server read finishes we never write, so a stale
+  // local snapshot cannot overwrite the server copy.
+  useEffect(() => {
+    if (!serverStateReady.current) return;
+    const dismissedIds: string[] = [];
+    const pinnedIds: string[] = [];
+    const snoozed: Record<string, string> = {};
+    const reminded: Record<string, string> = {};
+    const dueOverrides: Record<string, string> = {};
+    for (const m of state.messages) {
+      if (m.reviewed) dismissedIds.push(m.id);
+      if (m.pinned) pinnedIds.push(m.id);
+      if (m.snoozeUntil) snoozed[m.id] = m.snoozeUntil;
+      if (m.remindAt) reminded[m.id] = m.remindAt;
+      if (m.dueAt) dueOverrides[m.id] = m.dueAt;
+    }
+    const blob: UserDigestStateBlob = {
+      v: 1, dismissedIds, pinnedIds, snoozed, reminded, dueOverrides,
+      mutedSenders: state.mutedSenders,
+    };
+    const timer = window.setTimeout(() => { void saveUserState(blob); }, 600);
+    return () => window.clearTimeout(timer);
+  }, [state.messages, state.mutedSenders]);
+
   const allVisibleCount = state.messages.filter((m) => !m.removed).length;
   const filteredOut = allVisibleCount - entries.length;
-  const phase: 'results' | 'clear' | 'filtered' | 'empty' = pending.length
+  const searching = query.trim().length > 0 || unreadOnly;
+  const hasResults = activePending.length > 0 || snoozedItems.length > 0;
+  const phase: 'results' | 'clear' | 'filtered' | 'search' | 'empty' = hasResults
     ? 'results'
-    : filteredOut > 0
-      ? 'filtered'
-      : entries.length > 0
-        ? 'clear'
-        : 'empty';
+    : searching
+      ? 'search'
+      : filteredOut > 0
+        ? 'filtered'
+        : entries.length > 0
+          ? 'clear'
+          : 'empty';
 
   const statusCopy = {
     clear: { title: 'All clear', copy: 'Nothing in your recent inbox needs your attention.' },
     filtered: { title: 'No emails from selected accounts', copy: 'Nothing from the selected email accounts is in your digest right now.' },
-    empty: { title: 'Connect your Gmail', copy: 'Sign in with Google and your recent important mail will load here, grouped Urgent / Important and sorted by time. Read-only Gmail access; the connection token stays encrypted on the server.' },
+    search: { title: 'No emails match', copy: 'Nothing matches your search. Clear the search or Unread only to see everything.' },
+    empty: { title: 'All clear', copy: 'Nothing in your recent inbox needs your attention.' },
   } as const;
 
   const openDetail = (id: string) => setDetailId(id);
@@ -364,6 +573,11 @@ export default function App() {
         onBack={() => setDetailId(null)}
         onUpdate={(p) => updateMessage(detailItem.id, p)}
         onDelete={() => { updateMessage(detailItem.id, { removed: true }); setDetailId(null); }}
+        onTogglePin={() => togglePin(detailItem.id)}
+        onSnooze={(until) => snoozeItem(detailItem.id, until)}
+        onBringBack={() => bringBack(detailItem.id)}
+        onToggleRemind={() => toggleRemind(detailItem.id)}
+        onMute={() => muteSender(detailItem)}
       />
     );
   }
@@ -380,49 +594,103 @@ export default function App() {
               </button>
               <h1>Inbox digest</h1>
               <p className="swipe-hint">Swipe either way to dismiss.</p>
-              <div className="add-import-bar">
-                <button type="button" className="mini-pill" disabled={syncingAll} onClick={() => connectPrimary()}>
-                  {syncingAll ? 'Loading…' : hasLiveConnection ? 'Connect another Gmail' : 'Connect Gmail'}
+              <div className="search-row">
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search sender, subject or text…"
+                  aria-label="Search digest"
+                />
+                <button
+                  type="button"
+                  className={`chip-toggle${unreadOnly ? ' is-on' : ''}`}
+                  aria-pressed={unreadOnly}
+                  onClick={() => { vibrate(8); setUnreadOnly((v) => !v); }}
+                >
+                  Unread only
                 </button>
-                <button type="button" className="mini-pill alt" disabled={syncingAll} onClick={() => { vibrate(8); void refreshAll(); }}>Refresh</button>
               </div>
-              <div className="secondary-links">
-                <button type="button" className="text-link" onClick={() => { vibrate(6); setPanel('add'); }}>Add item manually</button>
-                <span aria-hidden="true">·</span>
-                <button type="button" className="text-link" onClick={() => { vibrate(6); setPanel('import'); }}>Import JSON</button>
+              <div className="add-import-bar">
+                <button type="button" className="mini-pill alt" disabled={syncingAll || booting} onClick={() => { vibrate(8); void refreshAll(); }}>
+                  {syncingAll ? 'Loading…' : 'Refresh'}
+                </button>
               </div>
             </header>
 
-            {phase !== 'results' && (
+            {booting && (
+              <section className="empty-inbox" data-phase="loading">
+                <div role="status">
+                  <span className="empty-envelope" aria-hidden="true" />
+                  <h2>Loading your inbox…</h2>
+                  <p>Reading your signed-in account&rsquo;s recent mail.</p>
+                </div>
+              </section>
+            )}
+
+            {!booting && backendConfigured === false && (
+              <section className="empty-inbox" data-phase="not-configured">
+                <div role="alert">
+                  <h2>Mail service is not set up yet</h2>
+                  <p>
+                    {loadError || 'This inbox cannot load mail yet.'}
+                    {backendMissing.length > 0 && (
+                      <> Missing server settings: {backendMissing.join(', ')}.</>
+                    )}
+                  </p>
+                  {showRetry && (
+                    <div className="empty-actions">
+                      <a className="mini-pill" href={connectUrlFor(user.email)}>Try Gmail sign-in again</a>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {!booting && backendConfigured !== false && loadError && (
+              <section className="empty-inbox" data-phase="error">
+                <div role="alert">
+                  <h2>Couldn&rsquo;t load your inbox</h2>
+                  <p>{loadError}</p>
+                  {showRetry && (
+                    <div className="empty-actions">
+                      <a className="mini-pill" href={connectUrlFor(user.email)}>Try Gmail sign-in again</a>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {!booting && phase !== 'results' && backendConfigured !== false && !loadError && (
               <section className="empty-inbox" data-phase={phase}>
                 <div role="status">
                   {phase === 'empty' && <span className="empty-envelope" aria-hidden="true" />}
                   <h2>{statusCopy[phase].title}</h2>
                   <p>{statusCopy[phase].copy}</p>
-                  {phase === 'empty' && (
-                    <>
-                      <div className="empty-actions">
-                        <button type="button" className="mini-pill" disabled={syncingAll} onClick={() => connectPrimary()}>
-                          {syncingAll ? 'Loading…' : 'Connect Gmail'}
-                        </button>
-                      </div>
-                      <div className="secondary-links centered">
-                        <button type="button" className="text-link" onClick={() => setPanel('add')}>Add item manually</button>
-                        <span aria-hidden="true">·</span>
-                        <button type="button" className="text-link" onClick={() => setPanel('import')}>Import JSON</button>
-                      </div>
-                    </>
-                  )}
                 </div>
+              </section>
+            )}
+
+            {pinnedItems.length > 0 && (
+              <section aria-label="Pinned" className="digest-group">
+                <h2><span className="priority-tag" data-priority="Pinned">Pinned</span><span className="group-count">{pinnedItems.length}</span></h2>
+                <InboxRows items={pinnedItems} open={openDetail} onDismiss={dismiss} onToggleRemind={toggleRemind} />
               </section>
             )}
 
             {groups.map(({ label, items }) => (
               <section key={label} aria-label={label} className="digest-group">
                 <h2><span className="priority-tag" data-priority={label}>{label}</span><span className="group-count">{items.length}</span></h2>
-                <InboxRows items={items} open={openDetail} onDismiss={dismiss} />
+                <InboxRows items={items} open={openDetail} onDismiss={dismiss} onToggleRemind={toggleRemind} />
               </section>
             ))}
+
+            {snoozedItems.length > 0 && (
+              <section aria-label="Snoozed" className="digest-group">
+                <h2><span className="priority-tag" data-priority="Snoozed">Snoozed</span><span className="group-count">{snoozedItems.length}</span></h2>
+                <InboxRows items={snoozedItems} open={openDetail} onBringBack={bringBack} />
+              </section>
+            )}
 
             {dismissed.length > 0 && (
               <details className="archive"><summary>Dismissed <span>{dismissed.length}</span></summary>
@@ -441,8 +709,8 @@ export default function App() {
 
         <aside className="side-preview" aria-label="Compact tile preview">
           <CompactTile
-            pendingCount={pending.length}
-            statusText={phase === 'empty' ? 'Connect Gmail to start' : phase === 'filtered' ? 'No emails here' : null}
+            pendingCount={activePending.length}
+            statusText={booting ? 'Loading…' : phase === 'filtered' ? 'No emails here' : phase === 'search' ? 'No match' : null}
           />
           <p className="side-note">
             Compact tile preview — the same live count as the digest, with the same theme.
@@ -484,68 +752,37 @@ export default function App() {
                         <span className="account-copy"><span className="account-name">{a.email || a.label}</span>{!a.email && <small>Connected account</small>}</span>
                         <span className="account-count">{accountCount(a.id)}</span>
                       </button>
-                      <button
-                        type="button"
-                        className="account-connect"
-                        disabled={syncingAll}
-                        onClick={() => beginConnect(a)}
-                        aria-label={`${connectedEmails.some((e) => e.toLowerCase() === (a.email || '').trim().toLowerCase()) ? 'Reconnect' : 'Connect'} ${a.email || a.label} with Gmail`}
-                      >
-                        {connectedEmails.some((e) => e.toLowerCase() === (a.email || '').trim().toLowerCase()) ? 'Reconnect' : 'Connect'}
-                      </button>
-                      <button type="button" className="account-remove" aria-label={`Remove ${a.email || a.label}`} title="Remove this local account label" onClick={() => removeAccount(a.id)}>×</button>
+                      <button type="button" className="account-remove" aria-label={`Remove ${a.email || a.label} and disconnect its Gmail`} title="Remove account and disconnect Gmail" onClick={() => removeAccount(a.id)}>×</button>
                     </div>
                   );
                 })}
               </div>
-              {state.accounts.length === 0 && <p className="accounts-note">No email accounts are added yet. Add one below, or stay on All.</p>}
+              {state.accounts.length === 0 && <p className="accounts-note">No email accounts are connected yet.</p>}
               {state.accounts.map((a) => {
                 const isConnected = connectedEmails.some((e) => e.toLowerCase() === (a.email || '').trim().toLowerCase());
                 const err = syncErrors[a.id];
                 if (!isConnected && !err) return null;
                 return (
                   <p key={a.id} className={`sync-status${err ? ' is-error' : ''}`} role="status">
-                    {a.email || a.label}: {err || 'Connected — tap Refresh in the digest to reload. Reconnect only if Google asks.'}
+                    {a.email || a.label}: {err || 'Connected.'}
                   </p>
                 );
               })}
-              <p className="accounts-note">Selecting one or more emails shows only those accounts&apos; items — hidden, not deleted. Unchecking the last selected email returns to All. Items with no source account show in All only. Tap Connect on a row and Google’s sign-in page opens; after you approve read-only access, the digest reloads with that Gmail’s recent mail.</p>
-              <div className="gmail-setup">
-                <div className="gmail-setup-head">
-                  <strong>Gmail connection{backendConfigured === false ? ' (one-time setup)' : ''}</strong>
-                  {backendConfigured === false && (
-                    <button type="button" className="text-link" onClick={() => setShowGmailSetup((v) => !v)} aria-expanded={showGmailSetup}>
-                      {showGmailSetup ? 'Hide steps' : 'Show steps'}
-                    </button>
-                  )}
+              <p className="accounts-note">Selecting one or more emails shows only those accounts&apos; items — hidden, not deleted. Unchecking the last selected email returns to All. Items with no source account show in All only.</p>
+
+              <h3 className="theme-section-title">Muted senders</h3>
+              {state.mutedSenders.length === 0 ? (
+                <p className="accounts-note">No muted senders. Open an email and tap Mute sender to hide that sender here.</p>
+              ) : (
+                <div className="muted-list">
+                  {state.mutedSenders.map((label) => (
+                    <div key={label} className="muted-row">
+                      <span title={label}>{label}</span>
+                      <button type="button" className="mini-pill alt muted-unmute" onClick={() => unmuteSender(label)} aria-label={`Unmute ${label}`}>Unmute</button>
+                    </div>
+                  ))}
                 </div>
-                {backendConfigured === false && showGmailSetup && (
-                  <div className="gmail-setup-body">
-                    <p>The server backend is not configured yet, so Connect cannot reach Google. This is a one-time owner setup (about 10 minutes, free). Secret values go <strong>only</strong> into the Vercel dashboard — never into chat or this repo:</p>
-                    <ol>
-                      <li><strong>Turso token store:</strong> create a free database at <a href="https://turso.tech" target="_blank" rel="noreferrer">turso.tech</a>, then copy its URL and create an auth token for it.</li>
-                      <li><a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noreferrer">Enable the Gmail API</a> in Google Cloud, then set the OAuth consent screen to External with scope <code>gmail.readonly</code>. If it stays in Testing mode, add your Gmail addresses as test users.</li>
-                      <li>Credentials → Create OAuth client ID → Web application. Authorized JavaScript origin: <code>https://inbox-digest-wheat.vercel.app</code>. Authorized redirect URI: <code>https://inbox-digest-wheat.vercel.app/api/auth/callback</code>.</li>
-                      <li>Generate two server keys on your own machine, for example with <code>openssl rand -hex 32</code> twice: one for <code>TOKEN_ENCRYPTION_KEY</code>, one for <code>SESSION_SECRET</code>.</li>
-                      <li>In Vercel: Project → Settings → Environment Variables → Production. Add <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, <code>TOKEN_ENCRYPTION_KEY</code>, <code>SESSION_SECRET</code>, <code>TURSO_DATABASE_URL</code> and <code>TURSO_AUTH_TOKEN</code>, then redeploy.</li>
-                    </ol>
-                    {backendMissing.length > 0 && (
-                      <p>Still missing on the server: {backendMissing.map((name) => <code key={name}>{name}</code>).reduce((acc: React.ReactNode, el, idx) => (idx === 0 ? el : <>{acc}, {el}</>), null)}.</p>
-                    )}
-                  </div>
-                )}
-                {backendConfigured === true && (
-                  <p className="gmail-setup-note">Backend configured. Tap Connect on an account row (or Connect Gmail) — Google’s sign-in page opens, and after you approve read-only access the digest loads automatically.</p>
-                )}
-                {backendConfigured === null && (
-                  <p className="gmail-setup-note">Checking the Gmail backend…</p>
-                )}
-                <small className="gmail-setup-note">How it works: Google’s hosted sign-in page → the server exchanges the code for a refresh token → the token is stored encrypted (AES-256-GCM) in Turso → mail loads with that token, so there is no hourly reconnect. Removing an account deletes its stored token. If the Google consent app stays in Testing mode, Google expires refresh tokens after 7 days, so reconnect about once a week; publishing the consent screen avoids that. A work/school Workspace mail may be blocked by organisation policy; personal Gmail works.</small>
-              </div>
-              <div className="add-account-row">
-                <input type="email" value={newAccountEmail} onChange={(e) => setNewAccountEmail(e.target.value)} placeholder="you@example.com" aria-label="New account email" />
-                <button type="button" className="mini-pill" onClick={addAccount}>Add account</button>
-              </div>
+              )}
             </section>
           )}
 
@@ -579,53 +816,28 @@ export default function App() {
           )}
         </div>
       )}
-
-      {panel && (
-        <AddImportPanel
-          mode={panel}
-          accounts={state.accounts}
-          defaultAccountId={selectedIds[0] || state.accounts[0]?.id || ''}
-          onClose={() => setPanel(null)}
-          onAdd={(msg) => { setMessages([...state.messages, msg]); vibrate([10, 40, 10]); setPanel(null); setFeedback('Added to inbox.'); }}
-          onImport={(msgs) => {
-            const existing = new Set(state.messages.map((m) => m.id));
-            const fresh = msgs.filter((m) => !existing.has(m.id));
-            setMessages([...state.messages, ...fresh]);
-            vibrate([10, 40, 10]);
-            setPanel(null);
-            setFeedback(`Imported ${fresh.length} item${fresh.length === 1 ? '' : 's'}.`);
-          }}
-          onExport={() => exportJson(state)}
-          onClearAll={() => { setMessages([]); setDetailId(null); }}
-          confirmClear={confirmClear}
-          setConfirmClear={setConfirmClear}
-        />
-      )}
     </main>
   );
 }
 
-function exportJson(state: DigestState) {
-  const blob = new Blob([JSON.stringify({ messages: state.messages, accounts: state.accounts, selectedAccountIds: state.selectedAccountIds, uiEffect: state.uiEffect, themeId: state.themeId }, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'inbox-digest-export.json';
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-function DetailView({ item, accountEmail, rootClass, onBack, onUpdate, onDelete }: {
+function DetailView({ item, accountEmail, rootClass, onBack, onUpdate, onDelete, onTogglePin, onSnooze, onBringBack, onToggleRemind, onMute }: {
   item: Message;
   accountEmail?: string;
   rootClass: string;
   onBack: () => void;
   onUpdate: (p: Partial<Message>) => void;
   onDelete: () => void;
+  onTogglePin: () => void;
+  onSnooze: (untilISO: string) => void;
+  onBringBack: () => void;
+  onToggleRemind: () => void;
+  onMute: () => void;
 }) {
   const [draft, setDraft] = useState(item.draft || '');
   const [chosen, setChosen] = useState<string | null>(null);
   const [copied, setCopied] = useState('');
+  const [pdfDate, setPdfDate] = useState(item.dueAt && item.dueAt.length === 10 ? item.dueAt : '');
+  const [pdfMsg, setPdfMsg] = useState('');
   const replies = item.suggestions?.length ? item.suggestions.slice(0, 3) : [defaultReply[item.kind]];
   const date = item.sentAt || item.receivedAt;
   const contextText = [
@@ -633,6 +845,10 @@ function DetailView({ item, accountEmail, rootClass, onBack, onUpdate, onDelete 
     `From: ${item.sender || 'Unavailable'}`,
     item.decisionSummary || item.summary ? `Summary: ${item.decisionSummary || item.summary}` : '',
   ].filter(Boolean).join('\n');
+  const snoozed = isSnoozedNow(item, Date.now());
+  const hasPdf = (item.attachments || []).some(
+    (a) => a.mimeType === 'application/pdf' || /\.pdf$/i.test(a.filename),
+  );
 
   const chooseReply = (label: string) => {
     vibrate(10);
@@ -662,6 +878,13 @@ function DetailView({ item, accountEmail, rootClass, onBack, onUpdate, onDelete 
     }
   };
 
+  const makePdfDeadline = () => {
+    vibrate(10);
+    if (!pdfDate) { setPdfMsg('Pick a date first.'); return; }
+    onUpdate({ dueAt: pdfDate, kind: 'deadline', remindAt: '' });
+    setPdfMsg(`Deadline set for ${dateLabel(pdfDate, item.timezone, true)}.`);
+  };
+
   return (
     <main className={`page detail ${rootClass.split(' ').slice(1).join(' ')}`}>
       <button className="back" type="button" aria-label="Back to inbox digest" onClick={() => { vibrate(8); onBack(); }}>
@@ -675,6 +898,37 @@ function DetailView({ item, accountEmail, rootClass, onBack, onUpdate, onDelete 
           <span className="priority-tag" data-priority={priorityLabel(item)}>{priorityLabel(item)}</span>
           <h1 id="email-title">{messageTitle(item)}</h1>
           <p className="decision-summary">{item.decisionSummary || item.summary || item.reason || item.subject}</p>
+
+          <div className="detail-actions" role="group" aria-label="Item actions">
+            <button type="button" className={`mini-pill alt${item.pinned ? ' is-set' : ''}`} aria-pressed={item.pinned} onClick={() => { vibrate(8); onTogglePin(); }}>
+              {item.pinned ? 'Pinned — tap to unpin' : 'Pin'}
+            </button>
+            {item.dueAt && (
+              <button type="button" className={`mini-pill alt${item.remindAt ? ' is-set' : ''}`} aria-pressed={!!item.remindAt} onClick={() => { vibrate(8); onToggleRemind(); }}>
+                {item.remindAt ? `Remind set · ${dateLabel(item.remindAt, item.timezone)}` : 'Remind day before'}
+              </button>
+            )}
+            <button type="button" className="mini-pill alt" onClick={() => { vibrate([8, 30, 8]); onMute(); onBack(); }}>
+              Mute sender
+            </button>
+          </div>
+          {!item.reviewed && (
+            <div className="detail-actions" role="group" aria-label="Snooze">
+              <span className="action-label">Snooze:</span>
+              <button type="button" className="mini-pill alt" onClick={() => { onSnooze(snoozeISO(1)); onBack(); }}>Tomorrow</button>
+              <button type="button" className="mini-pill alt" onClick={() => { onSnooze(snoozeISO(2)); onBack(); }}>In 2 days</button>
+              <button type="button" className="mini-pill alt" onClick={() => { onSnooze(snoozeISO(7)); onBack(); }}>Next week</button>
+            </div>
+          )}
+          {snoozed && (
+            <p className="due-line" role="status">
+              Snoozed until {dateLabel(item.snoozeUntil, item.timezone, true)}. Back in your inbox then, or{' '}
+              <button type="button" className="text-link" onClick={() => { vibrate(8); onBringBack(); }}>Bring back now</button>
+            </p>
+          )}
+          {item.dueAt && (
+            <p className="due-line">Due {dateLabel(item.dueAt, item.timezone, true)}</p>
+          )}
 
           <section className="original-copy" aria-labelledby="original-title">
             <h2 id="original-title" className="mail-heading"><ButtonGlyph name="mail" />Original email</h2>
@@ -690,6 +944,30 @@ function DetailView({ item, accountEmail, rootClass, onBack, onUpdate, onDelete 
               <a href={item.sourceURL} target="_blank" rel="noreferrer">{item.sourceURL.includes('mail.google.com') ? 'Open in Gmail' : 'Open in mail'}</a>
             )}
           </section>
+
+          {(item.attachments || []).length > 0 && (
+            <section className="original-copy attachments" aria-labelledby="attachments-title">
+              <h2 id="attachments-title" className="mail-heading"><ButtonGlyph name="mail" />Attachments</h2>
+              <ul className="attach-list">
+                {item.attachments.map((a, i) => (
+                  <li key={`${a.filename}-${i}`}>
+                    <span>{a.filename}</span>
+                    <small>{a.mimeType}{a.size ? ` · ${(a.size / 1024).toFixed(0)} KB` : ''}</small>
+                  </li>
+                ))}
+              </ul>
+              {hasPdf && (
+                <div className="pdf-deadline">
+                  <label>
+                    Deadline from the PDF
+                    <input type="date" value={pdfDate} onChange={(e) => { setPdfDate(e.target.value); setPdfMsg(''); }} aria-label="Deadline date from PDF attachment" />
+                  </label>
+                  <button type="button" className="mini-pill alt" onClick={makePdfDeadline}>Make deadline</button>
+                  {pdfMsg && <small role="status">{pdfMsg}</small>}
+                </div>
+              )}
+            </section>
+          )}
         </article>
 
         <footer className="action-panel">
@@ -727,145 +1005,44 @@ function DetailView({ item, accountEmail, rootClass, onBack, onUpdate, onDelete 
   );
 }
 
-function AddImportPanel({
-  mode, accounts, defaultAccountId, onClose, onAdd, onImport, onExport, onClearAll, confirmClear, setConfirmClear,
-}: {
-  mode: 'add' | 'import';
-  accounts: EmailAccount[];
-  defaultAccountId: string;
-  onClose: () => void;
-  onAdd: (m: Message) => void;
-  onImport: (m: Message[]) => void;
-  onExport: () => void;
-  onClearAll: () => void;
-  confirmClear: boolean;
-  setConfirmClear: (v: boolean) => void;
-}) {
-  const [tab, setTab] = useState<'add' | 'import'>(mode);
-  const [form, setForm] = useState({
-    title: '', sender: '', subject: '', kind: 'reply' as MessageKind, priority: '5',
-    reason: '', summary: '', body: '', sourceURL: '', dueAt: '', sourceAccountId: defaultAccountId,
-  });
-  const [importText, setImportText] = useState('');
-  const [importError, setImportError] = useState('');
-  const set = (k: keyof typeof form, v: string) => setForm((f) => ({ ...f, [k]: v }));
+export default function App() {
+  const [user, setUser] = useState<SignedInUser | null>(null);
+  const [checking, setChecking] = useState(true);
 
-  const submitAdd = () => {
-    const msg = normalizeMessage({
-      id: `local-${Date.now()}`,
-      kind: form.kind,
-      title: form.title || undefined,
-      sender: form.sender,
-      subject: form.subject || form.title,
-      summary: form.summary,
-      body: form.body,
-      reason: form.reason,
-      sourceURL: form.sourceURL,
-      dueAt: form.dueAt || '',
-      priority: Number(form.priority) || 5,
-      sentAt: new Date().toISOString(),
-      receivedAt: new Date().toISOString(),
-      sourceAccountId: form.sourceAccountId,
-      icon: form.kind === 'deadline' ? 'calendar' : form.kind === 'waiting' ? 'clock' : 'envelope',
-    });
-    if (!msg) { setImportError('Sender or subject is required.'); return; }
-    vibrate(10);
-    onAdd(msg);
-  };
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const me = await account.get();
+        if (cancelled) return;
+        setUser({ id: me.$id, email: (me.email || '').toLowerCase() });
+        setChecking(false);
+      } catch {
+        if (!cancelled) window.location.replace('/auth');
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
-  const submitImport = () => {
-    try {
-      const parsed = JSON.parse(importText) as unknown;
-      const rows: unknown[] = Array.isArray(parsed)
-        ? parsed
-        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { messages?: unknown }).messages)
-          ? (parsed as { messages: unknown[] }).messages
-          : parsed && typeof parsed === 'object'
-            ? [parsed]
-            : [];
-      const msgs = rows.map((r) => normalizeMessage(r, defaultAccountId)).filter((m): m is Message => !!m);
-      if (!msgs.length) { setImportError('No valid items found. Each item needs at least a sender or a subject.'); return; }
-      onImport(msgs);
-    } catch {
-      setImportError('That is not valid JSON. Paste an array of items, or a file exported from this app.');
-    }
-  };
-
-  const readFile = async (file: File | undefined) => {
-    if (!file) return;
-    setImportText(await file.text());
-    setImportError('');
-  };
-
-  return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <section className="settings-wrap" role="dialog" aria-modal="true" aria-label={tab === 'add' ? 'Add item' : 'Import JSON'}>
-        <div className="form-header">
-          <div className="settings-title-row"><h2>{tab === 'add' ? 'Add item' : 'Import JSON'}</h2></div>
-          <button type="button" className="close-button" aria-label="Close" onClick={onClose}>×</button>
+  if (checking || !user) {
+    return (
+      <main className="app-root effect-default theme-default">
+        <div className="web-layout">
+          <section className="page index" aria-label="Inbox digest">
+            <div className="inbox-board">
+              <section className="empty-inbox" data-phase="loading">
+                <div role="status">
+                  <span className="empty-envelope" aria-hidden="true" />
+                  <h2>Loading your inbox…</h2>
+                  <p>Checking your sign-in.</p>
+                </div>
+              </section>
+            </div>
+          </section>
         </div>
-        <div className="panel-tabs" role="tablist" aria-label="Add or import">
-          <button type="button" role="tab" aria-selected={tab === 'add'} className={tab === 'add' ? 'is-active' : ''} onClick={() => setTab('add')}>Add item</button>
-          <button type="button" role="tab" aria-selected={tab === 'import'} className={tab === 'import' ? 'is-active' : ''} onClick={() => setTab('import')}>Import JSON</button>
-        </div>
+      </main>
+    );
+  }
 
-        {tab === 'add' ? (
-          <form className="add-form" onSubmit={(e) => { e.preventDefault(); submitAdd(); }}>
-            <label>Action title<input value={form.title} onChange={(e) => set('title', e.target.value)} placeholder="e.g. Reply about the meeting notes" /></label>
-            <label>Sender<input value={form.sender} onChange={(e) => set('sender', e.target.value)} placeholder="Name or email" /></label>
-            <label>Subject<input value={form.subject} onChange={(e) => set('subject', e.target.value)} placeholder="Original subject (optional)" /></label>
-            <div className="form-row">
-              <label>Kind
-                <select value={form.kind} onChange={(e) => set('kind', e.target.value)}>
-                  <option value="reply">Needs reply</option>
-                  <option value="waiting">Follow up</option>
-                  <option value="deadline">Date / deadline</option>
-                  <option value="info">Good to know</option>
-                </select>
-              </label>
-              <label>Priority
-                <select value={form.priority} onChange={(e) => set('priority', e.target.value)}>
-                  <option value="1">Urgent</option>
-                  <option value="5">Important</option>
-                </select>
-              </label>
-            </div>
-            <label>Next step / reason<input value={form.reason} onChange={(e) => set('reason', e.target.value)} placeholder="One-line next step or deadline" /></label>
-            <label>Summary<textarea value={form.summary} onChange={(e) => set('summary', e.target.value)} rows={3} placeholder="Short preview shown in the email detail" /></label>
-            <label>Original email body<textarea value={form.body} onChange={(e) => set('body', e.target.value)} rows={5} placeholder="Paste the email text (optional)" /></label>
-            <div className="form-row">
-              <label>Due date<input type="date" value={form.dueAt} onChange={(e) => set('dueAt', e.target.value)} /></label>
-              <label>Source account
-                <select value={form.sourceAccountId} onChange={(e) => set('sourceAccountId', e.target.value)}>
-                  <option value="">Unknown account</option>
-                  {accounts.map((a) => <option key={a.id} value={a.id}>{a.email || a.label}</option>)}
-                </select>
-              </label>
-            </div>
-            <label>Mail link (https, optional)<input value={form.sourceURL} onChange={(e) => set('sourceURL', e.target.value)} placeholder="https://…" /></label>
-            {importError && <p className="form-error" role="alert">{importError}</p>}
-            <button type="submit" className="mini-pill form-submit">Add to inbox</button>
-          </form>
-        ) : (
-          <div className="add-form">
-            <p className="accounts-note">Paste a JSON array of digest items (same fields as an export), or load an exported .json file. Items keep their sourceAccountId when present; otherwise they use the first/selected account. Everything stays in this browser.</p>
-            <label>JSON<input type="file" accept=".json,application/json" onChange={(e) => void readFile(e.target.files?.[0])} /></label>
-            <label>Or paste JSON<textarea value={importText} onChange={(e) => { setImportText(e.target.value); setImportError(''); }} rows={8} placeholder={'[{"sender":"…","subject":"…","summary":"…","priority":1}]'} /></label>
-            {importError && <p className="form-error" role="alert">{importError}</p>}
-            <button type="button" className="mini-pill form-submit" onClick={submitImport}>Import items</button>
-            <div className="panel-tools">
-              <button type="button" className="mini-pill alt" onClick={onExport}>Export my digest JSON</button>
-              <button
-                type="button"
-                className="mini-pill danger"
-                onClick={() => { if (confirmClear) { onClearAll(); setConfirmClear(false); onClose(); } else { setConfirmClear(true); window.setTimeout(() => setConfirmClear(false), 3000); } }}
-              >
-                {confirmClear ? 'Tap again to clear all' : 'Clear all items'}
-              </button>
-            </div>
-          </div>
-        )}
-      </section>
-    </div>
-  );
+  return <Digest key={user.id} user={user} />;
 }

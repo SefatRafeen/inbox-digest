@@ -20,16 +20,16 @@ async function refreshAccessToken(refreshToken) {
   if (!res.ok || !json || !json.access_token) {
     const code = (json && json.error) || '';
     if (code === 'invalid_grant') {
-      throw new Error('This Gmail connection expired or was revoked. Tap Reconnect for this account.');
+      throw new Error('This Gmail connection expired or was revoked and needs to sign in again.');
     }
-    throw new Error('Could not refresh this Gmail connection. Tap Reconnect for this account.');
+    throw new Error('Could not refresh this Gmail connection. Please try Refresh again.');
   }
   return json.access_token;
 }
 
 async function digestForAccount(email) {
   const stored = await getStoredToken(email);
-  if (!stored) throw new Error('No stored connection for this account. Tap Connect for this account.');
+  if (!stored) throw new Error('No stored connection for this account.');
   const refreshToken = decryptToken(stored);
   const accessToken = await refreshAccessToken(refreshToken);
   return fetchAccountDigest(accessToken, email, 50);
@@ -43,7 +43,7 @@ export default async function handler(req, res) {
   const session = readSession(req);
   if (!session || !session.emails.length) {
     return sendJson(res, 401, {
-      error: 'Not connected. Sign in with Gmail first.',
+      error: 'Gmail is not connected for this sign-in yet.',
       configured: true,
       connectedAccounts: [],
       items: [],

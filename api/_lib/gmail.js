@@ -43,6 +43,75 @@ export function classifyMessage(input) {
   return { kind, priority: isUrgent ? 1 : 5, reason, icon };
 }
 
+const MONTH_INDEX = {
+  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+  jul: 6, aug: 7, sep: 8, sept: 8, oct: 9, nov: 10, dec: 11,
+};
+
+function isoDateOrEmpty(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return '';
+  if (year < 2000 || year > 2100 || month < 0 || month > 11 || day < 1 || day > 31) return '';
+  const d = new Date(Date.UTC(year, month, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month || d.getUTCDate() !== day) return '';
+  const mm = String(month + 1).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  return `${year}-${mm}-${dd}`;
+}
+
+/**
+ * Best-effort deadline date found in plain text (subject/snippet/body):
+ * ISO dates and "12 Jan 2027" / "January 12, 2027" forms. No year means
+ * the reference year, rolled a year forward when clearly in the past.
+ * Returns YYYY-MM-DD or '' when nothing plausible is found.
+ */
+export function parseDueDate(text, ref = new Date()) {
+  const hay = String(text || '').slice(0, 6000);
+  const iso = hay.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+  if (iso) {
+    const found = isoDateOrEmpty(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+    if (found) return found;
+  }
+  const monthName = 'jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec';
+  const withYear = (day, monthWord, year) => {
+    const month = MONTH_INDEX[String(monthWord).toLowerCase().slice(0, 3) === 'sep' && String(monthWord).toLowerCase().startsWith('sept') ? 'sept' : String(monthWord).toLowerCase().slice(0, 3)];
+    let y = year ? Number(year) : ref.getFullYear();
+    let found = isoDateOrEmpty(y, month, Number(day));
+    if (!year && found) {
+      const cutoff = new Date(ref.getTime() - 30 * 24 * 3600 * 1000);
+      const candidate = new Date(`${found}T12:00:00Z`);
+      if (candidate < cutoff) found = isoDateOrEmpty(y + 1, month, Number(day)) || found;
+    }
+    return found;
+  };
+  let m = hay.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${monthName})[a-z]*\\.?\\s*,?\\s*(\\d{4})?`, 'i'));
+  if (m) {
+    const found = withYear(m[1], m[2], m[3]);
+    if (found) return found;
+  }
+  m = hay.match(new RegExp(`\\b(${monthName})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s*,?\\s*(\\d{4})?`, 'i'));
+  if (m) {
+    const found = withYear(m[2], m[1], m[3]);
+    if (found) return found;
+  }
+  return '';
+}
+
+function extractAttachments(payload, out = []) {
+  if (!payload) return out;
+  const filename = String(payload.filename || '').trim();
+  if (filename) {
+    const size = payload.body && typeof payload.body.size === 'number' ? payload.body.size : 0;
+    out.push({
+      filename: filename.slice(0, 200),
+      mimeType: String(payload.mimeType || 'application/octet-stream'),
+      size,
+    });
+  }
+  const parts = Array.isArray(payload.parts) ? payload.parts : [];
+  for (const part of parts) extractAttachments(part, out);
+  return out;
+}
+
 function headerValue(headers, name) {
   const found = (headers || []).find((h) => String(h.name || '').toLowerCase() === name.toLowerCase());
   return (found && found.value ? String(found.value) : '').trim();
@@ -170,6 +239,9 @@ export async function fetchAccountDigest(accessToken, email, maxResults = 50) {
         sentAt: iso,
         receivedAt: iso,
         priority: classification.priority,
+        dueAt: classification.kind === 'deadline' ? parseDueDate(`${subject} ${snippet} ${body.slice(0, 3000)}`, when) : '',
+        unread: labels.includes('UNREAD'),
+        attachments: extractAttachments(raw.payload).slice(0, 10),
         labels,
       });
     }

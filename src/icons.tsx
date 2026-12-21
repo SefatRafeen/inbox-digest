@@ -21,6 +21,7 @@ const PATHS: Record<string, React.ReactNode> = {
   truck: (<><path d="M3 6h11v10H3zM14 10h4l3 3v3h-7z" /><circle cx="7" cy="18" r="1.8" /><circle cx="17" cy="18" r="1.8" /></>),
   heart: (<path d="M12 20S3 14.7 3 8.5C3 3 9.5 2.4 12 6.9 14.5 2.4 21 3 21 8.5 21 14.7 12 20 12 20Z" />),
   spinner: (<><circle cx="12" cy="12" r="9" strokeDasharray="42 14" /><path d="M12 3a9 9 0 0 1 9 9" /></>),
+  pin: (<><path d="M9 4h6l-1 6.5 3 3.5H7l3-3.5L9 4Z" /><path d="M12 14v7" /></>),
   'arrow-clockwise': (<><path d="M20 12a8 8 0 1 1-2.3-5.6" /><path d="M20 3v5h-5" /></>),
   trash: (<><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0-1 13H7L6 7m4 4v6m4-6v6" /></>),
 };

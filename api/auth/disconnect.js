@@ -23,6 +23,6 @@ export default async function handler(req, res) {
     return sendJson(res, 502, { error: 'Could not remove the stored token. Try again.', connectedAccounts: session.emails });
   }
   const remaining = session.emails.filter((e) => e !== email);
-  const setCookie = remaining.length ? sessionSetCookie(req, remaining) : sessionClearCookie(req);
+  const setCookie = remaining.length ? sessionSetCookie(req, remaining, { userId: session.awId, email: session.awEmail }) : sessionClearCookie(req);
   return sendJson(res, 200, { ok: true, connectedAccounts: remaining }, { 'Set-Cookie': setCookie });
 }

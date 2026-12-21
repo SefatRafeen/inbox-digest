@@ -80,8 +80,8 @@ export function AuthPage() {
         <span>Sign in with Google</span>
       </button>
       <p className="auth-note">
-        This sign-in handles your identity. Reading your Gmail inbox still uses the
-        digest&rsquo;s Connect Gmail flow on the home page.
+        After you sign in, your inbox digest loads automatically from this Google
+        account with read-only Gmail access.
       </p>
       <p className="auth-links">
         <a href="/">Back to Inbox Digest</a>
@@ -202,8 +202,8 @@ export function DashboardPage() {
         </button>
       </div>
       <p className="auth-note">
-        You are signed in with Appwrite. To read mail, use Connect Gmail in the digest —
-        that step asks Google for read-only Gmail access separately.
+        You are signed in. Open Inbox Digest and your mail loads automatically —
+        read-only Gmail access for this account, no extra setup in the app.
       </p>
     </AuthShell>
   );

@@ -165,8 +165,12 @@ function signPayload(payloadB64) {
   return crypto.createHmac('sha256', sessionSecret()).update(payloadB64).digest('base64url');
 }
 
-export function makeSessionValue(emails) {
+export function makeSessionValue(emails, aw) {
   const payload = { emails: [...new Set(emails.map((e) => String(e).toLowerCase()))], exp: Date.now() + SESSION_MAX_AGE * 1000 };
+  if (aw && aw.userId) {
+    payload.awId = String(aw.userId);
+    payload.awEmail = String(aw.email || '').toLowerCase();
+  }
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   return `${payloadB64}.${signPayload(payloadB64)}`;
 }
@@ -186,14 +190,14 @@ export function readSession(req) {
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
     if (!payload || typeof payload.exp !== 'number' || payload.exp <= Date.now()) return null;
     const emails = Array.isArray(payload.emails) ? payload.emails.filter((e) => typeof e === 'string') : [];
-    return { emails, exp: payload.exp };
+    return { emails, exp: payload.exp, awId: typeof payload.awId === 'string' ? payload.awId : '', awEmail: typeof payload.awEmail === 'string' ? payload.awEmail : '' };
   } catch {
     return null;
   }
 }
 
-export function sessionSetCookie(req, emails) {
-  return serializeCookie(SESSION_COOKIE, makeSessionValue(emails), req, { path: '/', maxAge: SESSION_MAX_AGE });
+export function sessionSetCookie(req, emails, aw) {
+  return serializeCookie(SESSION_COOKIE, makeSessionValue(emails, aw), req, { path: '/', maxAge: SESSION_MAX_AGE });
 }
 
 export function sessionClearCookie(req) {
@@ -210,6 +214,48 @@ export function stateClearCookie(req) {
 
 export function readStateCookie(req) {
   return parseCookies(req)[STATE_COOKIE] || '';
+}
+
+const BIND_COOKIE = 'id_aw_bind';
+const BIND_MAX_AGE = 900; // 15 minutes: just long enough to finish Google sign-in
+
+export function makeBindValue(userId, email) {
+  const payload = {
+    userId: String(userId),
+    email: String(email || '').toLowerCase(),
+    exp: Date.now() + BIND_MAX_AGE * 1000,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return `${payloadB64}.${signPayload(payloadB64)}`;
+}
+
+export function readBind(req) {
+  try {
+    const raw = parseCookies(req)[BIND_COOKIE];
+    if (!raw) return null;
+    const dot = raw.lastIndexOf('.');
+    if (dot <= 0) return null;
+    const payloadB64 = raw.slice(0, dot);
+    const sig = raw.slice(dot + 1);
+    const expected = signPayload(payloadB64);
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!payload || typeof payload.exp !== 'number' || payload.exp <= Date.now()) return null;
+    if (typeof payload.userId !== 'string' || !payload.userId) return null;
+    return { userId: payload.userId, email: typeof payload.email === 'string' ? payload.email : '' };
+  } catch {
+    return null;
+  }
+}
+
+export function bindSetCookie(req, userId, email) {
+  return serializeCookie(BIND_COOKIE, makeBindValue(userId, email), req, { path: '/api/auth', maxAge: BIND_MAX_AGE });
+}
+
+export function bindClearCookie(req) {
+  return clearCookie(BIND_COOKIE, req, '/api/auth');
 }
 
 // ------------------------------------------------------------------- Turso
@@ -255,16 +301,28 @@ export async function ensureTokenTable() {
     stmt('CREATE TABLE IF NOT EXISTS gmail_tokens(email TEXT PRIMARY KEY, token_enc TEXT, updated_at TEXT)'),
     { type: 'close' },
   ]);
+  // Bind each stored Gmail token to the Appwrite user who connected it.
+  // Older databases were created without these columns; add them once.
+  for (const sql of [
+    'ALTER TABLE gmail_tokens ADD COLUMN appwrite_user_id TEXT',
+    'ALTER TABLE gmail_tokens ADD COLUMN appwrite_email TEXT',
+  ]) {
+    try {
+      await tursoPipeline([stmt(sql), { type: 'close' }]);
+    } catch { /* column already exists */ }
+  }
   tableReady = true;
 }
 
-export async function upsertToken(email, tokenEnc) {
+export async function upsertToken(email, tokenEnc, aw) {
   await ensureTokenTable();
   const now = new Date().toISOString();
+  const awId = aw && aw.userId ? String(aw.userId) : '';
+  const awEmail = aw && aw.email ? String(aw.email).toLowerCase() : '';
   await tursoPipeline([
     stmt(
-      'INSERT INTO gmail_tokens(email, token_enc, updated_at) VALUES(?, ?, ?) ON CONFLICT(email) DO UPDATE SET token_enc=excluded.token_enc, updated_at=excluded.updated_at',
-      [email, tokenEnc, now],
+      'INSERT INTO gmail_tokens(email, token_enc, updated_at, appwrite_user_id, appwrite_email) VALUES(?, ?, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET token_enc=excluded.token_enc, updated_at=excluded.updated_at, appwrite_user_id=excluded.appwrite_user_id, appwrite_email=excluded.appwrite_email',
+      [email, tokenEnc, now, awId, awEmail],
     ),
     { type: 'close' },
   ]);
@@ -285,6 +343,42 @@ export async function deleteStoredToken(email) {
   await ensureTokenTable();
   await tursoPipeline([
     stmt('DELETE FROM gmail_tokens WHERE email = ?', [email]),
+    { type: 'close' },
+  ]);
+}
+
+// ------------------------------------------------- per-user digest state
+
+let stateTableReady = false;
+
+export async function ensureStateTable() {
+  if (stateTableReady) return;
+  await tursoPipeline([
+    stmt('CREATE TABLE IF NOT EXISTS user_digest_state(appwrite_user_id TEXT PRIMARY KEY, state_json TEXT, updated_at TEXT)'),
+    { type: 'close' },
+  ]);
+  stateTableReady = true;
+}
+
+export async function getUserState(awId) {
+  await ensureStateTable();
+  const results = await tursoPipeline([
+    stmt('SELECT state_json FROM user_digest_state WHERE appwrite_user_id = ?', [awId]),
+    { type: 'close' },
+  ]);
+  const rows = results[0]?.response?.result?.rows || [];
+  const v = rows[0]?.[0]?.value;
+  return typeof v === 'string' && v ? v : null;
+}
+
+export async function putUserState(awId, json) {
+  await ensureStateTable();
+  const now = new Date().toISOString();
+  await tursoPipeline([
+    stmt(
+      'INSERT INTO user_digest_state(appwrite_user_id, state_json, updated_at) VALUES(?, ?, ?) ON CONFLICT(appwrite_user_id) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at',
+      [awId, json, now],
+    ),
     { type: 'close' },
   ]);
 }

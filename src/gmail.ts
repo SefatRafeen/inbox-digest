@@ -16,6 +16,7 @@ export type BackendStatus = {
   configured: boolean;
   missing?: string[];
   connectedAccounts: string[];
+  appwriteEmail?: string;
 };
 
 export type RawDigestItem = {
@@ -35,6 +36,9 @@ export type RawDigestItem = {
   sentAt: string;
   receivedAt: string;
   priority: number;
+  dueAt?: string;
+  unread?: boolean;
+  attachments?: { filename: string; mimeType?: string; size?: number }[];
   labels?: string[];
 };
 
@@ -66,6 +70,7 @@ export async function fetchBackendStatus(): Promise<BackendStatus> {
     connectedAccounts: Array.isArray(json.connectedAccounts)
       ? json.connectedAccounts.filter((e: unknown) => typeof e === 'string')
       : [],
+    appwriteEmail: typeof json.appwriteEmail === 'string' ? json.appwriteEmail : '',
   };
 }
 
@@ -76,8 +81,8 @@ export async function fetchBackendDigest(): Promise<BackendDigest> {
     const msg =
       (json && typeof json.error === 'string' && json.error) ||
       (res.status === 401
-        ? 'Not connected yet. Tap Connect Gmail to sign in.'
-        : 'Backend is not configured yet. See Settings > Accounts for the one-time setup.');
+        ? 'Gmail is not connected for this sign-in yet.'
+        : 'The mail service is not set up yet.');
     throw new Error(msg);
   }
   return {
@@ -112,4 +117,56 @@ export function connectUrlFor(emailHint?: string): string {
 
 export function startBackendConnect(emailHint?: string) {
   window.location.href = connectUrlFor(emailHint);
+}
+
+/** Bind the backend Gmail connection to the signed-in Appwrite user. */
+export async function bindAppwriteUser(userId: string, email: string) {
+  try {
+    const res = await fetch('/api/auth/bind', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId, email }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export type UserDigestStateBlob = {
+  v: 1;
+  dismissedIds: string[];
+  pinnedIds: string[];
+  snoozed: Record<string, string>;
+  reminded: Record<string, string>;
+  dueOverrides: Record<string, string>;
+  mutedSenders: string[];
+};
+
+/** Per-user digest state kept server-side in Turso; keyed by Appwrite user id. */
+export async function fetchUserState(): Promise<UserDigestStateBlob | null> {
+  try {
+    const res = await fetch('/api/state', { credentials: 'same-origin' });
+    if (!res.ok) return null;
+    const json = await readJson(res);
+    const st = json?.state;
+    if (!st || typeof st !== 'object') return null;
+    return st as UserDigestStateBlob;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveUserState(state: UserDigestStateBlob) {
+  try {
+    await fetch('/api/state', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state }),
+    });
+  } catch {
+    /* localStorage per-user copy still holds the state */
+  }
 }

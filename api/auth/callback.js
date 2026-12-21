@@ -1,5 +1,5 @@
 import {
-  REDIRECT_URI, encryptToken, getEnv, isConfigured, readSession, readStateCookie,
+  REDIRECT_URI, bindClearCookie, encryptToken, getEnv, isConfigured, readBind, readSession, readStateCookie,
   redirect, requestUrl, sessionSetCookie, stateClearCookie, upsertToken,
 } from '../_lib/config.js';
 
@@ -59,14 +59,19 @@ export default async function handler(req, res) {
     });
     if (!tokens.refresh_token) return fail('missing_refresh_token');
     const email = await fetchEmail(tokens.access_token);
-    await upsertToken(email, encryptToken(tokens.refresh_token));
+    // The signed bind cookie (set right after Appwrite sign-in) says which
+    // Appwrite user this Gmail connection belongs to; the Gmail address
+    // itself was just proven by Google's profile response above.
+    const bind = readBind(req);
+    await upsertToken(email, encryptToken(tokens.refresh_token), bind);
 
     const existing = readSession(req);
     const emails = [...new Set([...(existing ? existing.emails : []), email])];
+    const aw = bind || (existing && existing.awId ? { userId: existing.awId, email: existing.awEmail } : null);
     res.writeHead(302, {
       Location: '/?connected=1',
       'Cache-Control': 'no-store',
-      'Set-Cookie': [stateClearCookie(req), sessionSetCookie(req, emails)],
+      'Set-Cookie': [stateClearCookie(req), bindClearCookie(req), sessionSetCookie(req, emails, aw)],
     });
     return res.end('');
   } catch {

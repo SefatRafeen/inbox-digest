@@ -13,16 +13,23 @@ connector**. A Vercel web page has no connector, so this app runs its own
 tiny backend with **Vercel Serverless Functions** (`/api`) using the
 standard Google OAuth **code flow**:
 
-1. You tap **Connect Gmail**. The browser navigates to `/api/auth/google`,
-   which redirects to Google's hosted sign-in page.
+1. After Appwrite sign-in, the app binds the signed-in user server-side
+   (`POST /api/auth/bind`, signed cookie) and checks `/api/auth/status`.
+   If that Google account is not connected yet, the browser automatically
+   continues to `/api/auth/google` (signed-in email as a login hint),
+   which redirects to Google's hosted sign-in page. There is no Connect
+   button in the app, and visitors just sign in with their own Gmail.
 2. You sign in at Google and approve read-only Gmail access
    (`https://www.googleapis.com/auth/gmail.readonly` only).
 3. Google returns a code to `/api/auth/callback`. The server function
    exchanges it for tokens using the **client secret that lives only in
    server environment variables**, then stores the refresh token
    **AES-256-GCM encrypted** in Turso.
-4. The server sets an httpOnly, HMAC-signed session cookie and sends you
-   back to the digest, which auto-loads via `/api/digest`.
+4. The server stores the token bound to the Appwrite user (see
+   `appwrite_user_id` / `appwrite_email` on `gmail_tokens`), sets an
+   httpOnly, HMAC-signed session cookie, and sends you back to the
+   digest, which auto-loads via `/api/digest` — newest first, Urgent /
+   Important grouped, deadlines shown where detected.
 
 Because the refresh token lives on the server, there is **no hourly
 reconnect** like the earlier browser-popup version: you reconnect only if
@@ -46,9 +53,17 @@ In addition to the Gmail backend below, the app has an **Appwrite Auth**
 `https://sgp.cloud.appwrite.io/v1`, provider `google` /
 `OAuthProvider.Google`), using the OAuth2 token flow only:
 `Account.createOAuth2Token`, then `Account.createSession` after redirect.
-This handles **identity login only** — it does not by itself grant inbox
-access. Reading Gmail still uses the existing backend `gmail.readonly`
-flow described below.
+This handles **identity login**. Reading Gmail still uses the existing
+backend `gmail.readonly` flow described below, made seamless: once
+`account.get()` succeeds the app calls `POST /api/auth/bind` with the
+Appwrite user id/email; the server seals them into a signed short-lived
+cookie, the Google callback stores the encrypted refresh token bound to
+that Appwrite user (`gmail_tokens.appwrite_user_id` /
+`appwrite_email`), and the session cookie carries the same binding.
+The Gmail address itself is never trusted from the browser — it is
+proven by Google's profile response in the callback. (Without an
+Appwrite API key the server cannot independently verify the Appwrite
+session; the signed cookie is the binding proof.)
 
 Routes:
 
@@ -79,7 +94,7 @@ One-time Appwrite Console steps (app owner):
 ## One-time backend setup (app owner, about 10 minutes, free)
 
 Until this is done, `/api/auth/status` reports `configured: false` and the
-app shows these steps in **Settings → Accounts**.
+app shows a plain not-set-up message naming the missing settings.
 
 ### 1. Turso (encrypted token store)
 
@@ -115,9 +130,10 @@ Production**, add exactly these names with your real values:
 - `TURSO_AUTH_TOKEN`
 
 Redeploy after adding them. **Paste values only into the Vercel dashboard —
-never into chat, code, or commits.** Afterwards, tap **Connect Gmail**,
-approve at Google, and the digest loads. Connect a second Gmail the same
-way with **Connect another Gmail**.
+never into chat, code, or commits.** Afterwards, sign in with Google in
+the app: on first sign-in it automatically continues to Google's
+read-only approval and then loads the digest. There is no Connect
+button to find — signing in is the whole flow.
 
 ### Testing-mode caveat
 
@@ -149,9 +165,12 @@ visitors may see Google's unverified-app warning.
   have a stored token **and** (when requested) match the requested list.
 - Removing an account in Settings calls `/api/auth/disconnect`, which
   deletes its stored token and reissues the session cookie.
-- Digest state (dismissals, reviewed flags, themes, account labels) stays
-  in your browser `localStorage` (`inbox-digest-web-v1`). Exported JSON
-  contains digest items and settings only.
+- Per-user digest state (dismissed, pinned, snoozed, reminders, manual
+  deadlines, muted senders) is saved server-side in Turso
+  (`user_digest_state`, keyed by Appwrite user id) via `/api/state` when
+  the backend is configured, with a per-user browser copy
+  (`inbox-digest-web-v1:<appwrite-user-id>`) as fallback/cache. Themes and
+  account labels live in that per-user browser copy.
 
 ## How mail is grouped (server heuristics, no AI)
 
@@ -176,19 +195,26 @@ selected returns to All; items with unknown source show in All only.
 
 ## Features
 
-- **Digest list** — Urgent / Important groups with counts, swipe either way
-  (pointer drag) to dismiss, Undo, collapsible **Dismissed** section, and
-  **Refresh** to reload from the server.
+- **Digest list** — Pinned section first, then Urgent / Important groups
+  with counts, swipe either way (pointer drag) to dismiss, Undo,
+  collapsible **Dismissed** section, **Snoozed** section with *Bring back
+  now*, and **Refresh** to reload from the server.
+- **Search + Unread only** — filter by sender/subject/text and unread
+  state, working together with the Accounts filter.
+- **Item actions** — Pin, Snooze (Tomorrow / In 2 days / Next week, then
+  auto-return), day-before *Remind* chip on deadline cards, and Mute
+  sender (managed under Settings → Accounts → Muted senders, with unmute).
 - **Email detail** — priority tag, summary, original email (from / to / date /
-  subject / account / plain-text body), **Open in Gmail** link, delete, and a
+  subject / account / plain-text body), due date, **Open in Gmail** link,
+  attachment list with a PDF *Make deadline* date picker, delete, and a
   sticky reply panel with editable copy-ready drafts.
 - **Settings (gear)** — **Accounts above Themes**, exactly like the widget.
   Themes → Effects (Default, Pop and Light, Lightish, Darkish) and Colours
   (the 14 Friends' Birthdays colour themes) apply to list, tile, and detail.
 - **Compact tile** — side preview of the square widget tile on wide screens.
-- **Local import/export** — manual add, JSON import/export, clear-all as
-  small secondary options next to Connect Gmail. Springy presses +
-  `navigator.vibrate` taps where supported, echoing the native haptics.
+- Springy presses + `navigator.vibrate` taps where supported, echoing
+  the native haptics. Reminders are in-app only (chip + saved state),
+  like the widget — no phone push.
 
 ## API routes
 
@@ -201,6 +227,11 @@ selected returns to All; items with unknown source show in All only.
   `{ items, connectedAccounts, errors }` with per-account errors isolated.
 - `POST /api/auth/disconnect` `{ email }` — session required; deletes the
   stored token for that email.
+- `POST /api/auth/bind` `{ userId, email }` — right after Appwrite
+  sign-in; sets the signed cookie binding the Gmail flow to this
+  Appwrite user.
+- `GET|POST /api/state` — per-user digest state in Turso
+  (`user_digest_state`), gated by the session or bind cookie.
 
 If any required server variable is missing, `status` reports
 `configured: false` and the auth/digest routes return a clear setup error
@@ -228,14 +259,6 @@ Deploy on Vercel: import this repository, framework **Vite**, build command
 The `/api` folder deploys as serverless functions automatically. Pushing to
 `main` redeploys when the Vercel project is connected to this repo.
 
-## JSON format (import/export)
-
-Import accepts an array of items, a single item, or an object with a
-`messages` array. Each item: `id`, `kind` (`reply | waiting | deadline |
-info`), `sender`, `subject`, `summary`, `body`, `reason`, `priority`
-(1 = Urgent, anything else = Important), `sourceAccountId` (matches an
-account id in Settings → Accounts; omit for unknown/All-only), `sourceURL`.
-
 ## Project structure
 
 ```
@@ -244,16 +267,18 @@ api/
   auth/callback.js     # code exchange, encrypted token store, session cookie
   auth/status.js       # configured flag + connected emails for the session
   auth/disconnect.js   # delete a stored token, reissue session
+  auth/bind.js         # signed cookie binding Gmail flow to Appwrite user
+  state.js             # per-user digest state in Turso (dismiss/pin/snooze/…)
   digest.js            # refresh + Gmail fetch per session account
   _lib/config.js       # server env, cookies, AES-GCM, Turso HTTP API
   _lib/gmail.js        # Gmail fetch + Urgent/Important classification
 src/
-  App.tsx      # digest list, detail view, settings, backend connect/refresh, add/import
-  gmail.ts     # backend client: status, digest, disconnect, connect redirect
+  App.tsx      # digest list/detail/settings; auto Gmail flow after sign-in
+  gmail.ts     # backend client: bind, status, digest, state, disconnect
   styles.css   # retro board + effect/colour themes (widget parity)
   themes.ts    # 14 colour themes + meta
   model.ts     # titles, priority, dates, filtering, item normalization
-  store.ts     # localStorage state (starts with no accounts)
+  store.ts     # per-user localStorage state, keyed by Appwrite user id
   icons.tsx    # inline SVG icons (no icon dependency)
   types.ts     # message/account/effect/theme types
 ```

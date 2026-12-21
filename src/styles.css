@@ -393,3 +393,33 @@ button.account-row:active{transform:scale(.99)}
 .auth-secondary-btn{min-height:48px;padding:10px 16px;border:2px solid #111;border-radius:999px;background:#fff9e9;color:#111;font-size:15px;font-weight:800;box-shadow:2px 3px 0 #111;cursor:pointer;transition:transform .15s cubic-bezier(.34,1.56,.64,1),box-shadow .15s ease}
 .auth-secondary-btn:active{transform:translate(1px,1px) scale(.98);box-shadow:1px 1px 0 #111}
 .auth-secondary-btn:disabled{opacity:.65;cursor:wait}
+
+/* post-sign-in digest: search, chips, detail actions, attachments, muted senders */
+.search-row{display:flex;gap:8px;align-items:center;margin-top:2px;position:relative;z-index:2}
+.search-row input{flex:1;min-width:0;min-height:40px;padding:8px 14px;border:2px solid #111;border-radius:999px;background:#fff;color:#111;font-size:14px}
+.chip-toggle{flex:none;min-height:40px;padding:7px 14px;border:2px solid #111;border-radius:999px;background:#fff9e9;color:#111;font-size:13px;font-weight:800;box-shadow:2px 2px 0 #111;cursor:pointer}
+.chip-toggle.is-on{background:#35e6a0}
+.row-chips{display:flex;gap:8px;flex-wrap:wrap;padding:0 4px 4px 62px}
+.row-chip{min-height:32px;padding:5px 12px;border:2px solid #111;border-radius:999px;background:#ffec47;color:#111;font-size:12px;font-weight:800;box-shadow:2px 2px 0 #111;cursor:pointer}
+.row-chip.is-set{background:#35e6a0}
+.mini-pill.is-set{background:#35e6a0}
+.priority-tag[data-priority="Pinned"]{background:#ffb347}
+.priority-tag[data-priority="Snoozed"]{background:#b4baff}
+.detail-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 4px}
+.detail-actions .action-label{font-size:13px;font-weight:800}
+.due-line{margin:10px 0 0;font-size:14px;font-weight:700;line-height:1.45}
+.attachments .attach-list{display:grid;gap:8px;margin:10px 0 0;padding:0}
+.attach-list li{display:flex;justify-content:space-between;gap:10px;align-items:baseline;padding:9px 12px;border:2px solid #111;border-radius:12px;background:#fff;color:#111;font-size:14px;font-weight:700;overflow-wrap:anywhere}
+.attach-list small{flex:none;color:#4b4b45;font-size:12px;font-weight:600}
+.pdf-deadline{display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin-top:14px}
+.pdf-deadline label{display:grid;gap:6px;font-size:13px;font-weight:800}
+.pdf-deadline input{min-height:42px;padding:8px 12px;border:2px solid #111;border-radius:12px;background:#fff;color:#111;font-size:14px}
+.pdf-deadline small{font-size:12px;font-weight:700}
+.muted-list{display:grid;gap:8px}
+.muted-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 12px;border:2px solid #111;border-radius:12px;background:#fff9e9;color:#111;font-size:14px;font-weight:700}
+.muted-row span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.muted-unmute{min-height:34px;padding:5px 12px;font-size:12px}
+.effect-samsung .search-row input,.effect-samsung .pdf-deadline input{background:rgb(255 255 255/.06);border-color:rgb(255 255 255/.16);color:#f2f5f9}
+.effect-samsung .attach-list li{background:rgb(255 255 255/.05);border-color:rgb(255 255 255/.12);color:#f2f5f9}
+.effect-samsung .muted-row{background:rgb(255 255 255/.05);border-color:rgb(255 255 255/.12);color:#f2f5f9}
+.effect-cute-apple .search-row input{border-color:rgb(0 0 0/.12);background:#fff}
