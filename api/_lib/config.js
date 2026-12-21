@@ -205,7 +205,7 @@ export function sessionClearCookie(req) {
 }
 
 export function stateSetCookie(req, state) {
-  return serializeCookie(STATE_COOKIE, state, req, { path: '/api/auth', maxAge: 600, sameSite: 'Lax' });
+  return serializeCookie(STATE_COOKIE, state, req, { path: '/api/auth', maxAge: 1800, sameSite: 'Lax' });
 }
 
 export function stateClearCookie(req) {
@@ -217,7 +217,7 @@ export function readStateCookie(req) {
 }
 
 const BIND_COOKIE = 'id_aw_bind';
-const BIND_MAX_AGE = 900; // 15 minutes: just long enough to finish Google sign-in
+const BIND_MAX_AGE = 1800; // 30 minutes: safely longer than a slow Google consent
 
 export function makeBindValue(userId, email) {
   const payload = {
@@ -281,16 +281,62 @@ async function tursoPipeline(requests) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* ignore */ }
-  if (!res.ok) throw new Error(`Token store request failed (${res.status}).`);
+  if (!res.ok) {
+    const detail = json && typeof json.error === 'string' ? json.error : '';
+    const err = new Error(`Token store request failed (${res.status})${detail ? `: ${detail}` : ''}.`);
+    err.httpStatus = res.status;
+    throw err;
+  }
   const results = Array.isArray(json?.results) ? json.results : [];
   for (const r of results) {
-    if (r.type === 'error') throw new Error('Token store request failed.');
+    if (r.type === 'error') {
+      const code = r.error && typeof r.error.code === 'string' ? r.error.code : '';
+      const message = r.error && typeof r.error.message === 'string' ? r.error.message : '';
+      const err = new Error(`Token store request failed${code ? ` (${code})` : ''}${message ? `: ${message}` : ''}.`);
+      err.storeCode = code;
+      throw err;
+    }
   }
   return results;
 }
 
 function stmt(sql, args = []) {
-  return { type: 'execute', stmt: { sql, args: args.map((v) => ({ value: v == null ? null : String(v) })) } };
+  return {
+    type: 'execute',
+    stmt: {
+      sql,
+      args: args.map((v) => (v == null ? { type: 'null' } : { type: 'text', value: String(v) })),
+    },
+  };
+}
+
+// Map any Turso failure to a short, non-secret stage code for the UI.
+export function storageErrorCode(err) {
+  const code = String((err && err.storeCode) || '');
+  const msg = String((err && err.message) || '');
+  const hay = `${code} ${msg}`.toLowerCase();
+  if (code === 'SQLITE_READONLY' || hay.includes('readonly') || hay.includes('read-only') || hay.includes('read only')) {
+    return 'storage_readonly';
+  }
+  const status = err && typeof err.httpStatus === 'number' ? err.httpStatus : 0;
+  if (status === 401 || hay.includes('401') || hay.includes('unauthor') || hay.includes('authenticate')) return 'storage_auth';
+  if (status === 403 || hay.includes('403') || hay.includes('forbidden')) return 'storage_forbidden';
+  if (status === 404 || hay.includes('404') || hay.includes('not found')) return 'storage_not_found';
+  if (status === 400 || hay.includes('400') || hay.includes('malformed')) return 'storage_bad_request';
+  return 'storage_failed';
+}
+
+// Cheap storage health check for /api/auth/status: table DDL proves the
+// token can write (a read-only token fails CREATE with SQLITE_READONLY),
+// and a parameterized SELECT proves auth/DB pairing + arg encoding.
+export async function probeTokenStorage() {
+  try {
+    await ensureTokenTable();
+    await tursoPipeline([stmt('SELECT ?', ['1']), { type: 'close' }]);
+    return { ok: true, code: '' };
+  } catch (err) {
+    return { ok: false, code: storageErrorCode(err) };
+  }
 }
 
 let tableReady = false;

@@ -17,6 +17,8 @@ export type BackendStatus = {
   missing?: string[];
   connectedAccounts: string[];
   appwriteEmail?: string;
+  storageOk?: boolean;
+  storageError?: string;
 };
 
 export type RawDigestItem = {
@@ -71,6 +73,9 @@ export async function fetchBackendStatus(): Promise<BackendStatus> {
       ? json.connectedAccounts.filter((e: unknown) => typeof e === 'string')
       : [],
     appwriteEmail: typeof json.appwriteEmail === 'string' ? json.appwriteEmail : '',
+    storageOk: json.storageOk === true,
+    storageError:
+      typeof json.storageError === 'string' && /^[a-z0-9_]+$/.test(json.storageError) ? json.storageError : '',
   };
 }
 

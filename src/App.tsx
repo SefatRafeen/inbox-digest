@@ -405,6 +405,15 @@ function Digest({ user }: { user: SignedInUser }) {
     }
   };
 
+  // Retry must re-seed the short-lived Appwrite bind cookie first — a plain
+  // link straight to Google can arrive at the callback with an expired bind.
+  const retryGmailSignIn = async () => {
+    vibrate(8);
+    try { sessionStorage.removeItem(GMAIL_REDIRECT_FLAG); } catch { /* ignore */ }
+    await bindAppwriteUser(user.id, user.email);
+    window.location.href = connectUrlFor(user.email);
+  };
+
   const refreshAll = async () => {
     if (backendConfigured === false) {
       setLoadError('');
@@ -422,7 +431,7 @@ function Digest({ user }: { user: SignedInUser }) {
     let cancelled = false;
     (async () => {
       const params = new URLSearchParams(window.location.search);
-      const authError = params.get('auth_error') || '';
+      const authError = params.get('auth_error') || params.get('gmailError') || '';
       const cleanParams = () => {
         if ((params.get('connected') || authError) && window.history.replaceState) {
           window.history.replaceState(null, '', window.location.pathname);
@@ -437,6 +446,15 @@ function Digest({ user }: { user: SignedInUser }) {
         setConnectedEmails(status.connectedAccounts || []);
 
         if (!status.configured) {
+          cleanParams();
+          setBooting(false);
+          serverStateReady.current = true;
+          return;
+        }
+
+        if (status.storageOk === false) {
+          setLoadError(`Mail storage check failed (${status.storageError || 'storage_failed'}). Please try again after the server settings are checked.`);
+          setShowRetry(true);
           cleanParams();
           setBooting(false);
           serverStateReady.current = true;
@@ -476,7 +494,19 @@ function Digest({ user }: { user: SignedInUser }) {
             connect_failed: 'Gmail connection failed. Please try again.',
             missing_code: 'Google sign-in did not finish. Please try again.',
           };
-          setLoadError(messages[authError] || 'Gmail sign-in did not finish. Please try again.');
+          let loadMessage = messages[authError] || '';
+          if (!loadMessage) {
+            if (authError.startsWith('token_exchange')) {
+              loadMessage = `Google could not finish the Gmail connection (${authError}). Please try again.`;
+            } else if (authError.startsWith('profile')) {
+              loadMessage = `Reading your Gmail profile failed (${authError}). Please try again.`;
+            } else if (authError.startsWith('storage')) {
+              loadMessage = `Saving your Gmail connection failed (${authError}). Please try again.`;
+            } else {
+              loadMessage = 'Gmail sign-in did not finish. Please try again.';
+            }
+          }
+          setLoadError(loadMessage);
           setShowRetry(true);
           cleanParams();
           setBooting(false);
@@ -640,7 +670,7 @@ function Digest({ user }: { user: SignedInUser }) {
                   </p>
                   {showRetry && (
                     <div className="empty-actions">
-                      <a className="mini-pill" href={connectUrlFor(user.email)}>Try Gmail sign-in again</a>
+                      <button type="button" className="mini-pill" onClick={() => { void retryGmailSignIn(); }}>Try Gmail sign-in again</button>
                     </div>
                   )}
                 </div>
@@ -654,7 +684,7 @@ function Digest({ user }: { user: SignedInUser }) {
                   <p>{loadError}</p>
                   {showRetry && (
                     <div className="empty-actions">
-                      <a className="mini-pill" href={connectUrlFor(user.email)}>Try Gmail sign-in again</a>
+                      <button type="button" className="mini-pill" onClick={() => { void retryGmailSignIn(); }}>Try Gmail sign-in again</button>
                     </div>
                   )}
                 </div>
