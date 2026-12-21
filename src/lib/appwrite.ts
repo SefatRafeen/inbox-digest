@@ -12,6 +12,10 @@ export const client = new Client()
   .setEndpoint(endpoint)
   .setProject(projectId);
 
+// One startup health check so setup can be confirmed in the browser;
+// fire-and-forget so a failed check never breaks the app.
+client.ping().catch(() => undefined);
+
 export const account = new Account(client);
 
 export { OAuthProvider };
