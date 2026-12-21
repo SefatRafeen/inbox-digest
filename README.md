@@ -39,6 +39,43 @@ set once in Vercel.
 > tokens, client secrets, or database credentials. It starts empty until
 > *you* sign in: no accounts are connected or seeded by default.
 
+## Appwrite sign-in (identity layer)
+
+In addition to the Gmail backend below, the app has an **Appwrite Auth**
+"Sign in with Google" layer (project `6b286af20028d3786e6d`, endpoint
+`https://sgp.cloud.appwrite.io/v1`, provider `google` /
+`OAuthProvider.Google`), using the OAuth2 token flow only:
+`Account.createOAuth2Token`, then `Account.createSession` after redirect.
+This handles **identity login only** — it does not by itself grant inbox
+access. Reading Gmail still uses the existing backend `gmail.readonly`
+flow described below.
+
+Routes:
+
+- `/auth` — signed-out screen with the **Sign in with Google** button.
+  If `account.get()` succeeds, it redirects to `/dashboard`.
+- `/auth/success` — reads `tokenId` + `secret` from the query string,
+  awaits `account.createSession(...)`, then goes to `/dashboard`.
+- `/auth/failure` — shows an error and a way back to `/auth`.
+- `/dashboard` — signed-in mini dashboard (name from `account.get()`,
+  Sign out via `deleteSession({ sessionId: "current" })`). Without a
+  session it redirects to `/auth`.
+
+Public frontend config lives in `src/lib/appwrite.ts` (optional env
+names `VITE_APPWRITE_ENDPOINT` / `VITE_APPWRITE_PROJECT_ID`, see
+`.env.example`). **Never put a Google Client Secret in frontend code.**
+
+One-time Appwrite Console steps (app owner):
+
+1. Open the project in the Appwrite Console.
+2. **Auth → Social providers**: enable **Google** (provider id `google`).
+   Enter the Google **Client ID** and **Client Secret** there only —
+   in the Console, never in this repo or chat.
+3. Add a **Web platform** for `https://inbox-digest-wheat.vercel.app`
+   (plus `http://localhost:5173` for local dev). The success/failure
+   URLs are built from `window.location.origin`, so they must match a
+   registered platform hostname.
+
 ## One-time backend setup (app owner, about 10 minutes, free)
 
 Until this is done, `/api/auth/status` reports `configured: false` and the

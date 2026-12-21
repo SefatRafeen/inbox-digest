@@ -3,5 +3,11 @@
   "framework": "vite",
   "buildCommand": "pnpm run build",
   "installCommand": "pnpm install",
-  "outputDirectory": "dist"
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/auth", "destination": "/index.html" },
+    { "source": "/auth/success", "destination": "/index.html" },
+    { "source": "/auth/failure", "destination": "/index.html" },
+    { "source": "/dashboard", "destination": "/index.html" }
+  ]
 }

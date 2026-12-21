@@ -371,3 +371,25 @@ button.account-row:active{transform:scale(.99)}
 .effect-samsung .gmail-setup input{background:#121212;border-color:rgb(255 255 255/.2);color:#f2f5f9}
 .effect-samsung .gmail-setup-body code{background:rgb(255 255 255/.12)}
 .effect-samsung .gmail-setup-note{color:#c9d1d9}
+
+/* Appwrite auth pages (/auth, /auth/success, /auth/failure, /dashboard) */
+.auth-page{min-height:100dvh;display:grid;place-items:center;padding:20px;background:linear-gradient(135deg,#ffb347,#ff8055)}
+.auth-card{width:min(100%,420px);padding:26px 22px;border:2px solid #111;border-radius:22px;background:#35e6a0;box-shadow:6px 7px 0 #111;text-align:center}
+.auth-eyebrow{font-size:12px;font-weight:900;letter-spacing:.08em;text-transform:uppercase;color:#33332d}
+.auth-card h1{margin-top:6px;font-size:24px;font-weight:900;line-height:1.2;color:#111}
+.auth-muted{margin-top:10px;font-size:14px;line-height:1.5;color:#2b2b26}
+.auth-note{margin-top:16px;font-size:12.5px;line-height:1.55;color:#3a3a34}
+.auth-error{margin-top:14px;padding:10px 12px;border:2px solid #111;border-radius:12px;background:#ff625d;color:#111;font-size:14px;font-weight:700;line-height:1.45}
+.google-btn{margin-top:20px;width:100%;min-height:52px;display:inline-flex;align-items:center;justify-content:center;gap:10px;padding:10px 18px;border:2px solid #111;border-radius:999px;background:#111;color:#fff;font-size:16px;font-weight:800;box-shadow:3px 4px 0 #111;cursor:pointer;transition:transform .15s cubic-bezier(.34,1.56,.64,1),box-shadow .15s ease}
+.google-btn:hover{filter:brightness(1.15)}
+.google-btn:active{transform:translate(2px,2px) scale(.98);box-shadow:1px 1px 0 #111}
+.google-btn:disabled{opacity:.65;cursor:wait}
+.auth-links{margin-top:18px;font-size:14px;font-weight:700}
+.auth-links a{color:#111;text-decoration:underline;text-underline-offset:3px}
+.auth-user-name{margin-top:12px;font-size:20px;font-weight:900;overflow-wrap:anywhere;color:#111}
+.auth-actions{display:grid;gap:10px;margin-top:20px}
+.auth-primary-link{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:10px 16px;border:2px solid #111;border-radius:999px;background:#ffec47;color:#111;font-size:15px;font-weight:900;text-decoration:none;box-shadow:2px 3px 0 #111}
+.auth-primary-link:active{transform:translate(1px,1px) scale(.98);box-shadow:1px 1px 0 #111}
+.auth-secondary-btn{min-height:48px;padding:10px 16px;border:2px solid #111;border-radius:999px;background:#fff9e9;color:#111;font-size:15px;font-weight:800;box-shadow:2px 3px 0 #111;cursor:pointer;transition:transform .15s cubic-bezier(.34,1.56,.64,1),box-shadow .15s ease}
+.auth-secondary-btn:active{transform:translate(1px,1px) scale(.98);box-shadow:1px 1px 0 #111}
+.auth-secondary-btn:disabled{opacity:.65;cursor:wait}
